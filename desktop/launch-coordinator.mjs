@@ -66,6 +66,11 @@ export class LaunchCoordinator {
     if (this.intent.kind === 'startup' && (!this.status || this.status.state === 'setup')) { this.intent.deadline = null; return; }
     const mode = this.status.desktop?.mode;
     if (mode === 'shared' && !this.status.codexUpdate) { this.intent = null; this.publish({ state: 'idle' }); return; }
+    if (this.status.state === 'starting' && this.status.hostConnecting === true) {
+      this.intent.deadline = null;
+      this.publish({ state: 'opening', message: WAITING_MESSAGE });
+      return;
+    }
     if (this.status.runtime?.state === 'preparing') {
       this.intent.deadline = null;
       const message = mode === 'closed'

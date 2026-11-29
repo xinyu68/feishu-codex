@@ -20,7 +20,8 @@ export function runWindowlessScript(script, args = [], { timeout = 30_000 } = {}
       finish(() => reject(new Error('Windows 无窗口操作超时。')));
     }, timeout);
     child.once('error', error => finish(() => reject(error)));
-    child.once('exit', code => finish(() => code === 0 ? resolve() : reject(new Error(`Windows 无窗口操作失败（${code ?? 'unknown'}）。`))));
+    child.once('exit', code => finish(() => code === 0 ? resolve() : reject(Object.assign(
+      new Error(`Windows 无窗口操作失败（${code ?? 'unknown'}）。`), { exitCode: code }))));
   });
 }
 

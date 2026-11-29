@@ -147,17 +147,22 @@ test('unavailable updater retains its fallback; checking stays visible and preve
 test('retained data offers recovery and never hides all actions behind an old migration result', async ({ page }) => {
   await fixture(page, { state: 'setup', setupMode: 'restore', canWrite: false,
     reason: '原有飞书配置和偏好已保留，恢复连接后即可继续使用。', migration: { status: 'succeeded', message: '接管完成' } });
-  for (const [name, contentType] of [['html', 'text/html'], ['js', 'text/javascript'], ['css', 'text/css']]) {
-    const body = await readFile(new URL(`../../desktop/bootstrap.${name}`, import.meta.url));
-    await page.route(`**/bootstrap.${name}`, route => route.fulfill({ body, contentType }));
-  }
-  await page.goto('/bootstrap.html');
+  await openBootstrap(page);
   await expect(page.getByRole('button', { name: '恢复连接', exact: true })).toBeEnabled();
   await expect(page.locator('#description')).not.toContainText('接管完成');
   await page.getByRole('button', { name: '恢复连接', exact: true }).click();
   expect(await page.evaluate(() => (window as unknown as { nativeCalls: string[] }).nativeCalls)).toEqual(['restore']);
   await expect(page.locator('#description')).toHaveText('正在连接本机服务…');
+  await expect(page.locator('#retry')).toBeHidden();
 });
+
+async function openBootstrap(page: Page) {
+  for (const [name, contentType] of [['html', 'text/html'], ['js', 'text/javascript'], ['css', 'text/css']]) {
+    const body = await readFile(new URL(`../../desktop/bootstrap.${name}`, import.meta.url));
+    await page.route(`**/bootstrap.${name}`, route => route.fulfill({ body, contentType }));
+  }
+  await page.goto('/bootstrap.html');
+}
 
 test('login startup and close behavior are editable; old Codex icon row is removed', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 680 });
@@ -259,11 +264,7 @@ test('bootstrap exposes the same confirm-and-connect flow before the workbench i
   await page.setViewportSize({ width: 1024, height: 680 });
   const independent: DesktopStatus = { ...ready, state: 'paused', canWrite: false, desktop: { mode: 'independent' } };
   await fixture(page, independent);
-  for (const [name, contentType] of [['html', 'text/html'], ['js', 'text/javascript'], ['css', 'text/css']]) {
-    const body = await readFile(new URL(`../../desktop/bootstrap.${name}`, import.meta.url));
-    await page.route(`**/bootstrap.${name}`, route => route.fulfill({ body, contentType }));
-  }
-  await page.goto('/bootstrap.html');
+  await openBootstrap(page);
   await page.evaluate(value => (window as unknown as { updateNative(status: DesktopStatus): void }).updateNative(value), {
     ...independent,
     runtime: { state: 'preparing' },
@@ -286,4 +287,51 @@ test('bootstrap exposes the same confirm-and-connect flow before the workbench i
   await page.evaluate(value => (window as unknown as { updateNative: (value: DesktopStatus) => void }).updateNative(value), { ...ready, state: 'error', canWrite: false, runtime: { state: 'backoff' }, launch: { state: 'error' } });
   await page.getByRole('button', { name: '重试连接', exact: true }).click();
   expect(await page.evaluate(() => (window as unknown as { nativeCalls: string[] }).nativeCalls)).toEqual(['switch', 'switch', 'retry']);
+});
+
+test('bootstrap waits through cold startup, submits one retry and keeps its failure visible', async ({ page }) => {
+  await fixture(page, { state: 'starting', launch: { state: 'opening' } });
+  await openBootstrap(page);
+  const publish = (status: DesktopStatus) => page.evaluate(value => (window as unknown as { updateNative(status: DesktopStatus): void }).updateNative(value), status);
+  const retry = page.getByRole('button', { name: '重试连接', exact: true });
+  const waiting = page.getByRole('status');
+  await expect(waiting).toHaveText('正在连接本机服务…');
+  await expect(retry).toHaveCount(0);
+  await publish({ state: 'paused', runtime: { state: 'starting' }, bridge: { state: 'stopped' } });
+  await expect(waiting).toHaveText('正在连接本机服务…');
+  await expect(retry).toHaveCount(0);
+  const blocked: DesktopStatus = { state: 'error', runtime: { state: 'blocked' }, reason: '后台启动失败' };
+  await publish(blocked);
+  await expect(retry).toBeEnabled();
+  await page.evaluate(() => {
+    const controls = window as unknown as { nativeCalls: string[]; failRetry(): void };
+    window.feishuCodex!.retry = () => {
+      controls.nativeCalls.push('retry');
+      return new Promise((_resolve, reject) => { controls.failRetry = () => reject(new Error('启动服务失败')); });
+    };
+    const button = document.querySelector<HTMLButtonElement>('#retry')!;
+    button.click();
+    button.click();
+  });
+  await publish({ ...blocked, launch: { state: 'error' } });
+  await expect(waiting).toHaveText('正在连接本机服务…');
+  await expect(retry).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { nativeCalls: string[] }).nativeCalls)).toEqual(['retry']);
+  await page.evaluate(() => (window as unknown as { failRetry(): void }).failRetry());
+  await expect(page.getByRole('alert')).toHaveText('启动服务失败');
+  await expect(retry).toBeEnabled();
+  await publish(blocked);
+  await expect(page.getByRole('alert')).toHaveText('启动服务失败');
+  await publish({ state: 'starting', retryPending: true, launch: { state: 'error' } });
+  await expect(page.getByRole('alert')).toBeEmpty();
+  await expect(retry).toHaveCount(0);
+  await expect(page.locator('#desktopGuidance')).toBeHidden();
+  await publish({ ...blocked, actionError: '后台拒绝了重试请求' });
+  await publish(blocked);
+  await expect(page.getByRole('alert')).toHaveText('后台拒绝了重试请求');
+  await expect(retry).toBeEnabled();
+  await publish(ready);
+  await expect(page.getByRole('alert')).toBeEmpty();
+  await expect(waiting).toContainText('服务已经就绪');
+  await expect(retry).toHaveCount(0);
 });

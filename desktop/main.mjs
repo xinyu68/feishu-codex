@@ -11,6 +11,7 @@ import { changeLoginStartup, loginStartupEnabled } from './login-startup.mjs';
 import { restoreInstallation } from './installation.mjs';
 import { UpdateCoordinator } from './update-coordinator.mjs';
 import { forceQuitOwnedServices } from './force-quit.mjs';
+import { HostConnection } from './host-connection.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const productRoot = app.isPackaged ? path.join(process.resourcesPath, 'product') : path.dirname(here);
@@ -19,8 +20,8 @@ const dataDir = path.resolve(process.env.FEISHU_CODEX_DATA_DIR || path.join(app.
 if (process.env.FEISHU_CODEX_TEST_HIDDEN === '1') app.setPath('userData', path.join(dataDir, 'electron-profile'));
 const bootstrapUrl = pathToFileURL(path.join(here, 'bootstrap.html')).toString();
 const bridgeOrigin = 'http://127.0.0.1:8790';
-let window, tray, quitting = false, hostStarted = false, lastStatus = { state: 'starting', canWrite: false, reason: '正在检查本机服务…' };
-let pollBusy = false, retryRequired = false, hostStartRequestedAt = 0;
+let window, tray, quitting = false, lastStatus = { state: 'starting', hostConnecting: true, canWrite: false, reason: '正在连接本机服务…' };
+let pollBusy = false;
 let quitPromise;
 let updates;
 let freshSetupBusy = false, freshSetupJustCompleted = false;
@@ -28,6 +29,8 @@ let restorePromise, restoreAttempted = false, restoreError = '';
 const migration = new MigrationRunner({ productRoot, dataDir, onChange: () => { void poll(); } });
 const preferencesPath = path.join(dataDir, 'desktop', 'preferences.json');
 const preferences = new LaunchPreferences({ read: () => readJson(preferencesPath), write: value => atomicJson(preferencesPath, value) });
+const hostConnection = new HostConnection({ start: startHost, readStatus: readHostStatus, taskState: hostTaskState,
+  retry: ({ saved }) => sendControl(saved, 'retry', 35_000) });
 const loginStartupOptions = { path: process.execPath, args: [] };
 function canConfigureLoginStartup() { return process.platform === 'win32' && app.isPackaged && process.env.FEISHU_CODEX_TEST_HIDDEN !== '1'; }
 function readLoginStartup() { return canConfigureLoginStartup() && loginStartupEnabled(app.getLoginItemSettings(loginStartupOptions)); }
@@ -68,12 +71,30 @@ else {
 }
 
 function showWindow() { if (!window || process.env.FEISHU_CODEX_TEST_HIDDEN === '1') return; if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
-function currentStatus() { return { ...lastStatus, shellVersion: app.getVersion(), launch: launch.getState(), update: updates?.getState() ?? { phase: 'unavailable' } }; }
+function currentStatus() { return { ...lastStatus, retryPending: hostConnection.retryPending, shellVersion: app.getVersion(), launch: launch.getState(), update: updates?.getState() ?? { phase: 'unavailable' } }; }
 function publishStatus() { if (window && !window.isDestroyed()) window.webContents.send('desktop:status', currentStatus()); }
 
-async function control(action, timeout = 35_000, params = {}) {
+async function readControlFile() {
   const saved = await readJson(path.join(dataDir, 'desktop', 'host-control.json'));
   if (!saved || !samePath(saved.root, productRoot) || !samePath(saved.dataDir, dataDir) || !Number.isInteger(saved.port) || saved.port < 1024 || saved.port > 65535) throw new Error('本机服务尚未就绪。');
+  return saved;
+}
+
+async function readHostStatus() {
+  const saved = await readControlFile();
+  const response = await fetch(`http://127.0.0.1:${saved.port}/status`, { signal: AbortSignal.timeout(3_000) });
+  if (!response.ok) throw new Error('本机服务暂未响应。');
+  const status = await response.json();
+  const updatedAt = Date.parse(status.updatedAt);
+  if (!Number.isInteger(saved.pid) || status.pid !== saved.pid || !Number.isFinite(updatedAt) || Date.now() - updatedAt > 20_000) throw new Error('连接状态尚未更新。');
+  return { saved, status };
+}
+
+async function control(action, timeout = 35_000, params = {}) {
+  return sendControl(await readControlFile(), action, timeout, params);
+}
+
+async function sendControl(saved, action, timeout, params = {}) {
   const response = await fetch(`http://127.0.0.1:${saved.port}/control`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Host-Token': saved.token }, body: JSON.stringify({ action, ...params }), signal: AbortSignal.timeout(timeout) });
   const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error || '桌面操作暂未成功。'), { code: result.code });
@@ -92,11 +113,6 @@ async function resolveNode() {
 }
 
 async function startHost() {
-  if (hostStarted) return;
-  const deployment = await readJson(path.join(dataDir, 'desktop', 'deployment.json'));
-  if (!deployment || deployment.state !== 'active' || !samePath(deployment.productRoot, productRoot)) {
-    lastStatus = { state: 'setup', canWrite: false, reason: '请先完成本机设置。' }; return;
-  }
   const node = await resolveNode();
   try { await runWindowlessScript(path.join(productRoot, 'scripts', 'desktop-start.vbs'), [productRoot, node, dataDir]); }
   catch (error) {
@@ -105,7 +121,16 @@ async function startHost() {
     await restoreInstallation({ productRoot, nodePath: node, dataDir });
     await runWindowlessScript(path.join(productRoot, 'scripts', 'desktop-start.vbs'), [productRoot, node, dataDir]);
   }
-  hostStarted = true; hostStartRequestedAt = Date.now();
+}
+
+async function hostTaskState() {
+  const node = await resolveNode();
+  try {
+    await runWindowlessScript(path.join(productRoot, 'scripts', 'desktop-start.vbs'), [productRoot, node, dataDir, 'status'], { timeout: 5_000 });
+    return 'running';
+  } catch (error) {
+    return error.exitCode === 11 ? 'stopped' : 'unknown';
+  }
 }
 
 async function restoreExisting() {
@@ -116,7 +141,7 @@ async function restoreExisting() {
     restorePromise = (async () => {
       if (migrationActive(await migration.refresh())) throw new Error('本机设置仍在进行，请等待完成。');
       await restoreInstallation({ productRoot, nodePath: await resolveNode(), dataDir });
-      hostStarted = false; retryRequired = false;
+      hostConnection.reset();
       return { ok: true };
     })().catch(error => { restoreError = error.message; throw error; }).finally(() => { restorePromise = null; });
   }
@@ -169,7 +194,7 @@ async function poll() {
       deployment = await readJson(path.join(dataDir, 'desktop', 'deployment.json'));
     }
     if (migrationActive(migrationState) || !deployment || deployment.state !== 'active' || !samePath(deployment.productRoot, productRoot)) {
-      hostStarted = false; retryRequired = false;
+      hostConnection.reset();
       const setupMode = deployment || await hasLegacySetup() ? 'restore' : 'fresh';
       lastStatus = { state: 'setup', canWrite: false, migration: migrationState,
         setupMode, setupInstalling: freshSetupBusy || Boolean(restorePromise),
@@ -177,25 +202,12 @@ async function poll() {
       if (window.webContents.getURL() !== bootstrapUrl) await window.loadURL(bootstrapUrl);
       return;
     }
-    if (retryRequired) throw new Error('本机服务已停止。点击“重试连接”恢复。');
-    await startHost();
-    if (hostStarted) {
-      const saved = await readJson(path.join(dataDir, 'desktop', 'host-control.json'));
-      if (!saved || !samePath(saved.root, productRoot) || !samePath(saved.dataDir, dataDir)) throw new Error('正在连接本机服务…');
-      const response = await fetch(`http://127.0.0.1:${saved.port}/status`, { signal: AbortSignal.timeout(3_000) });
-      if (!response.ok) throw new Error('本机服务暂未响应。');
-      const status = await response.json();
-      if (status.pid !== saved.pid || !status.updatedAt || Date.now() - Date.parse(status.updatedAt) > 20_000) throw new Error('连接状态尚未更新。');
-      lastStatus = status;
-      if (status.bridge?.state === 'ready' && window.webContents.getURL() === bootstrapUrl) {
-        await window.loadURL(`${bridgeOrigin}/${freshSetupJustCompleted ? '?setup=feishu' : ''}`);
-        freshSetupJustCompleted = false;
-      }
+    lastStatus = await hostConnection.poll();
+    if (lastStatus.bridge?.state === 'ready' && window.webContents.getURL() === bootstrapUrl) {
+      await window.loadURL(`${bridgeOrigin}/${freshSetupJustCompleted ? '?setup=feishu' : ''}`);
+      freshSetupJustCompleted = false;
     }
   } catch (error) {
-    if (hostStarted && Date.now() - hostStartRequestedAt > 15_000) {
-      try { if ((await ownedHostPresence()).host === 'dead') { hostStarted = false; retryRequired = true; } } catch { }
-    }
     lastStatus = { state: 'error', canWrite: false, reason: error.message === 'fetch failed' ? '连接暂未恢复，可重试或查看日志。' : error.message };
   }
   finally { pollBusy = false; launch.update(lastStatus); publishStatus(); }
@@ -226,7 +238,7 @@ async function performQuit({ forUpdate = false } = {}) {
     if (launch.inFlight) throw new Error('Codex 正在打开或切换连接，请等操作完成后再退出。');
     if (migrationActive(await migration.refresh())) throw new Error('首次接管正在进行。可以关闭窗口收起到托盘，请等接管完成后再退出应用。');
     const deployment = await readJson(path.join(dataDir, 'desktop', 'deployment.json'));
-    if (hostStarted || (deployment?.state === 'active' && samePath(deployment.productRoot, productRoot))) {
+    if (hostConnection.requestedAt !== null || (deployment?.state === 'active' && samePath(deployment.productRoot, productRoot))) {
       try {
           try { await control('shutdown', 90_000); }
           catch (error) {
@@ -241,7 +253,7 @@ async function performQuit({ forUpdate = false } = {}) {
       catch (error) {
         const presence = await ownedHostPresence();
         if (presence.host !== 'dead') throw error;
-        if (hostStarted && Date.now() - hostStartRequestedAt < 8_000) throw new Error('本机服务正在启动，请等待就绪后再退出。');
+        if (hostConnection.requestedAt !== null && Date.now() - hostConnection.requestedAt < 8_000) throw new Error('本机服务正在启动，请等待就绪后再退出。');
         if (presence.children !== 'dead') throw new Error('本机服务连接已中断，暂时无法核对剩余服务的进程归属。请重试连接后退出。');
       }
     }
@@ -315,7 +327,7 @@ async function start() {
     },
     openCodex: () => launch.openCodex(),
     switchToShared: () => launch.switchToShared(),
-    retry: async () => { hostStarted = false; retryRequired = false; await startHost(); if (hostStarted) await control('retry'); await poll(); return currentStatus(); },
+    retry: async () => { hostConnection.requestRetry(); publishStatus(); await poll(); return currentStatus(); },
     openLogs: async () => { const directory = path.join(dataDir, 'desktop'); await fs.mkdir(directory, { recursive: true }); const error = await shell.openPath(directory); if (error) throw new Error(error); return { ok: true }; },
     checkForUpdates: async () => updates ? updates.check() : { phase: 'unavailable' },
     downloadUpdate: async () => { if (!updates) throw new Error('请先安装正式版应用。'); return updates.download(); },
@@ -323,7 +335,7 @@ async function start() {
       if (!updates) throw new Error('请先安装正式版应用。');
       try { return await updates.install(); }
       catch (error) {
-        if (quitting) { quitting = false; hostStarted = false; retryRequired = false; void poll(); }
+        if (quitting) { quitting = false; hostConnection.reset(); void poll(); }
         throw error;
       }
     },

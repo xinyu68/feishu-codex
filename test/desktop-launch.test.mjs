@@ -105,6 +105,44 @@ test('slow runtime preparation keeps the startup request until Codex and Feishu 
   assert.equal(f.coordinator.getState().state, 'idle');
 });
 
+test('automatic host connection retries keep startup pending until the host can open Codex', async () => {
+  const f = fixture();
+  const connecting = { state: 'starting', hostConnecting: true, canWrite: false };
+  f.coordinator.start(enabled);
+  f.coordinator.update(ready('closed', false));
+  f.advance(80_000);
+  f.coordinator.update(connecting);
+  f.advance(120_000);
+  f.coordinator.update(connecting);
+  assert.equal(f.coordinator.getState().state, 'opening');
+  assert.equal(f.calls(), 0);
+
+  f.advance(120_000);
+  f.coordinator.update(ready('closed', false));
+  f.advance(80_000);
+  f.coordinator.update(ready());
+  f.coordinator.update(ready());
+  await drain();
+  assert.equal(f.calls(), 1);
+  assert.equal(f.coordinator.getState().state, 'idle');
+});
+
+test('a host that stops retrying still times out', async () => {
+  const connecting = { state: 'starting', hostConnecting: true, canWrite: false };
+  const stopped = { state: 'error', reason: '本机服务已停止。', canWrite: false };
+  const f = fixture();
+  f.coordinator.start(enabled);
+  f.coordinator.update(connecting);
+  f.advance(120_000);
+  f.coordinator.update(stopped);
+  f.advance(90_000);
+  f.coordinator.update(stopped);
+  assert.equal(f.coordinator.getState().state, 'error');
+  f.coordinator.update(ready());
+  await drain();
+  assert.equal(f.calls(), 0);
+});
+
 test('double click shares one confirmation and carries the originally confirmed identity', async () => {
   let confirm, confirmations = 0, restarts = 0;
   const expected = { pid: 73, exe: 'original', startedAt: 'before-popup' };
@@ -195,7 +233,8 @@ test('manual open can focus an existing shared Codex, but never acts on unknown 
 });
 
 test('quitting cancels pending startup without closing any process', async () => {
-  const f = fixture(); f.coordinator.start(enabled); f.coordinator.cancelPending(); f.coordinator.update(ready());
+  const f = fixture(); f.coordinator.start(enabled); f.coordinator.update({ state: 'starting', hostConnecting: true });
+  f.coordinator.cancelPending(); f.coordinator.update(ready());
   await drain(); assert.equal(f.calls(), 0);
 });
 

@@ -1,14 +1,21 @@
 Option Explicit
 
 Const TASK_STATE_RUNNING = 4
+Const TASK_STATE_QUEUED = 2
+Const TASK_STATE_DISABLED = 1
+Const TASK_STATE_READY = 3
 Const TASK_CREATE_OR_UPDATE = 6
 Const TASK_LOGON_INTERACTIVE_TOKEN = 3
 Dim arguments, productRoot, nodePath, dataDir, hostScript, expectedExecutable, expectedArguments
 Dim legacyHostScript, legacyExecutable, legacyArguments
-Dim scheduler, folder, task, definition, action, runningTask, shell, wasRunning
+Dim scheduler, folder, task, definition, action, runningTask, shell, wasRunning, statusOnly, state
 
 Set arguments = WScript.Arguments
-If arguments.Count <> 3 Then WScript.Quit 2
+If arguments.Count <> 3 And arguments.Count <> 4 Then WScript.Quit 2
+statusOnly = (arguments.Count = 4)
+If statusOnly Then
+  If arguments.Item(3) <> "status" Then WScript.Quit 2
+End If
 productRoot = arguments.Item(0)
 nodePath = arguments.Item(1)
 dataDir = arguments.Item(2)
@@ -39,18 +46,26 @@ If StrComp(action.WorkingDirectory, productRoot, vbTextCompare) <> 0 Then WScrip
 If StrComp(action.Path, expectedExecutable, vbTextCompare) <> 0 Or StrComp(action.Arguments, expectedArguments, vbBinaryCompare) <> 0 Then
   If StrComp(action.Path, legacyExecutable, vbTextCompare) <> 0 Then WScript.Quit 6
   If StrComp(action.Arguments, legacyArguments, vbBinaryCompare) <> 0 Then WScript.Quit 7
-  action.Path = expectedExecutable
-  action.Arguments = expectedArguments
-  On Error Resume Next
-  Set task = folder.RegisterTaskDefinition("Feishu Codex Desktop Host", definition, TASK_CREATE_OR_UPDATE, definition.Principal.UserId, Empty, TASK_LOGON_INTERACTIVE_TOKEN)
-  If Err.Number <> 0 Then
-    If wasRunning Then WScript.Quit 0
-    WScript.Quit 10
+  If Not statusOnly Then
+    action.Path = expectedExecutable
+    action.Arguments = expectedArguments
+    On Error Resume Next
+    Set task = folder.RegisterTaskDefinition("Feishu Codex Desktop Host", definition, TASK_CREATE_OR_UPDATE, definition.Principal.UserId, Empty, TASK_LOGON_INTERACTIVE_TOKEN)
+    If Err.Number <> 0 Then
+      If wasRunning Then WScript.Quit 0
+      WScript.Quit 10
+    End If
+    On Error GoTo 0
   End If
-  On Error GoTo 0
 End If
 
-If task.State <> TASK_STATE_RUNNING Then
+state = task.State
+If statusOnly Then
+  If state = TASK_STATE_RUNNING Or state = TASK_STATE_QUEUED Then WScript.Quit 0
+  If state = TASK_STATE_DISABLED Or state = TASK_STATE_READY Then WScript.Quit 11
+  WScript.Quit 12
+End If
+If state <> TASK_STATE_RUNNING And state <> TASK_STATE_QUEUED Then
   On Error Resume Next
   Set runningTask = task.Run(Empty)
   If Err.Number <> 0 Then WScript.Quit 9

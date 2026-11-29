@@ -105,9 +105,35 @@ async function pipeReady(pipe) {
 
 export async function startHost(options = {}) {
   if (process.platform !== 'win32') throw new Error('当前版本仅支持 Windows。');
-  const root = path.resolve(options.root || path.dirname(path.dirname(fileURLToPath(import.meta.url))));
   const dataDir = path.resolve(options.dataDir || process.env.FEISHU_CODEX_DATA_DIR || path.join(process.env.USERPROFILE, '.feishu-codex'));
   const directory = path.join(dataDir, 'desktop');
+  const log = async text => { await fs.appendFile(path.join(directory, 'host.log'), `${new Date().toISOString()} ${text}\n`).catch(() => {}); };
+  const started = performance.now(), timings = {};
+  let stage = 'configuration', stageStarted = started;
+  const startup = {
+    phase(next) {
+      const now = performance.now();
+      timings[stage] = Math.round(now - stageStarted);
+      stage = next; stageStarted = now;
+    },
+    async finish(result, error) {
+      const last = stage;
+      this.phase('finished');
+      const cause = error instanceof SyntaxError ? '（JSON 格式错误）' : Number.isInteger(error?.errno) ? `（系统错误 ${error.errno}）` : '';
+      await log(`桌面后台启动计时：${result}${cause}；阶段 ${last}；总计 ${Math.round(performance.now() - started)}ms；分步(ms) ${JSON.stringify(timings)}`);
+    },
+  };
+  try { return await runHost(options, dataDir, directory, log, startup); }
+  catch (error) {
+    // The scheduled VBScript runs without a console, even on an early failure.
+    await fs.mkdir(directory, { recursive: true }).catch(() => {});
+    await startup.finish('启动失败', error);
+    throw error;
+  }
+}
+
+async function runHost(options, dataDir, directory, log, startup) {
+  const root = path.resolve(options.root || path.dirname(path.dirname(fileURLToPath(import.meta.url))));
   const codexHome = path.resolve(options.codexHome || defaultCodexHome());
   const probe = options.runtimeProbe || runtimeProbe;
   const port = Number(options.port || 18792), bridgePort = Number(options.bridgePort || 8790);
@@ -119,30 +145,35 @@ export async function startHost(options = {}) {
   let ws = new URL(wsUrl);
   if (ws.protocol !== 'ws:' || ws.hostname !== '127.0.0.1' || ws.username || ws.password || ws.pathname !== '/' || ws.search || ws.hash || Number(ws.port) < 1024) throw new Error('Codex 连接地址必须是本机地址。');
   if (![port, bridgePort].every(value => Number.isInteger(value) && value >= 1024 && value < 65536) || new Set([port, bridgePort, Number(ws.port)]).size !== 3) throw new Error('后台端口配置无效。');
+  startup.phase('deployment');
   const deployment = await readJson(path.join(directory, 'deployment.json'));
   if (!deployment || deployment.state !== 'active' || !samePath(deployment.productRoot, root)) throw new Error('尚未完成桌面版设置。请打开 Feishu Codex，按提示继续。');
   await fs.mkdir(directory, { recursive: true });
-  const log = async text => { await fs.appendFile(path.join(directory, 'host.log'), `${new Date().toISOString()} ${text}\n`).catch(() => {}); };
+  startup.phase('trackedIdentities');
   const ports = [port, bridgePort, Number(ws.port)];
   const inspector = options.inspector || inspectWindows;
   const executePowerShell = options.runPowerShell || runPowerShell;
   const trackedPids = new Set([process.pid]);
-  for (const name of ['host', 'relay', 'runtime', 'bridge']) {
-    const saved = await readJson(path.join(directory, `${name}-identity.json`));
+  const recorded = await Promise.all(['host', 'relay', 'runtime', 'bridge'].map(name => readJson(path.join(directory, `${name}-identity.json`))));
+  for (const saved of recorded) {
     if (Number.isInteger(saved?.pid)) trackedPids.add(saved.pid);
   }
+  startup.phase('windowsInspection');
+  const initialInspectionStarted = performance.now();
   let snapshot = await inspector(root, ports, [...trackedPids]);
-  let inspectedAt = Date.now(), inspection;
+  let inspectedAt = initialInspectionStarted, inspection;
   async function inspectFresh(maxAge = 0) {
-    if (maxAge > 0 && Date.now() - inspectedAt <= maxAge) return snapshot;
-    if (!inspection) inspection = inspector(root, ports, [...trackedPids]).then(value => { snapshot = value; inspectedAt = Date.now(); return value; }).finally(() => { inspection = null; });
+    if (!inspection && maxAge > 0 && performance.now() - inspectedAt <= maxAge) return snapshot;
+    if (!inspection) inspection = inspector(root, ports, [...trackedPids]).then(value => { snapshot = value; inspectedAt = performance.now(); return value; }).finally(() => { inspection = null; });
     return inspection;
   }
+  startup.phase('hostOwnership');
   const ownIdentity = snapshot.processes.find(item => item.pid === process.pid);
   if (!ownIdentity?.startedAt || !ownIdentity?.exe) throw new Error('无法确认后台进程身份。');
   const oldHost = await readJson(path.join(directory, 'host-identity.json'));
   if (oldHost && sameProcess(oldHost, snapshot.processes.find(item => item.pid === oldHost.pid))) throw new Error('桌面后台已经运行。');
   if (snapshot.connections.some(item => item.state === 'Listen' && item.localPort === port)) throw new Error('桌面后台端口被其他程序占用。');
+  startup.phase('bundledSkill');
   try {
     const skill = await installBundledSkill({ root, codexHome });
     if (skill.status !== 'unchanged') await log(`内置 Skill：${skill.status} · ${skill.path}${['conflict', 'modified'].includes(skill.status) ? '（保留现有文件）' : ''}`);
@@ -150,6 +181,7 @@ export async function startHost(options = {}) {
       await atomicJson(path.join(directory, 'managed-skill-home.json'), { schema: 1, owner: managedSkillOwner, codexHome });
     }
   } catch (error) { await log(`内置 Skill 暂未安装：${error.code || error.message}；共享服务继续运行。`); }
+  startup.phase('hostState');
   const token = randomBytes(32).toString('hex');
   const stablePipe = savedRuntime.desktopToolsPipe || '\\\\.\\pipe\\feishu-codex-desktop-tools';
   const components = Object.fromEntries(['relay', 'runtime', 'bridge'].map(name => [name, { name, state: 'stopped', budget: new RestartBudget(), identity: null, child: null, error: '', stableAt: 0 }]));
@@ -231,7 +263,7 @@ export async function startHost(options = {}) {
     return { exe: process.execPath, args: [entry, ...(name === 'relay' ? ['--pipe', stablePipe] : [])], entry, port: name === 'bridge' ? bridgePort : 0 };
   }
 
-  async function ensure(name) {
+  async function ensure(name, startupTrace) {
     if (stopping) return;
     const item = components[name];
     if (!item.identity) item.identity = await readJson(path.join(directory, `${name}-identity.json`));
@@ -252,7 +284,7 @@ export async function startHost(options = {}) {
         if (!item.identity || !sameProcess(item.identity, snapshot.processes.find(candidate => candidate.pid === item.identity.pid))) {
           item.state = 'blocked'; item.error = runtimePreparationError; return;
         }
-      }
+      } finally { startupTrace?.phase('runtime'); }
     }
     const spec = definition(name);
     if (!item.identity && item.child) {
@@ -518,9 +550,17 @@ export async function startHost(options = {}) {
     catch (error) { endpointDesktop = reconnecting; throw error; }
   }
 
-  async function tick({ recover = true } = {}) {
+  async function tick({ recover = true, startupTrace } = {}) {
     if (stopping) return publish();
-    snapshot = await inspectFresh();
+    // Reuse only the first, still-current inspection. Count acquisition time
+    // too: a slow Windows query can return a process list already seconds old.
+    if (startupTrace && !inspection && inspectedAt === initialInspectionStarted && performance.now() - initialInspectionStarted <= 500) {
+      startupTrace.phase('reusedInspection');
+    } else {
+      startupTrace?.phase('tickInspection');
+      snapshot = await inspectFresh();
+    }
+    startupTrace?.phase('topology');
     desktop = desktopMode(snapshot, Number(ws.port), launchedDesktop);
     refreshUpdateState();
     try { await recoverEndpoint(); }
@@ -533,9 +573,11 @@ export async function startHost(options = {}) {
     if (endpointChange || endpointRecoveryError) return publicState;
     for (const name of ['relay', 'runtime', 'bridge']) {
       if (stopping) break;
-      try { await ensure(name); } catch (error) { components[name].state = 'blocked'; components[name].error = error.message; }
+      startupTrace?.phase(name === 'runtime' ? 'runtimePreparation' : name);
+      try { await ensure(name, startupTrace); } catch (error) { components[name].state = 'blocked'; components[name].error = error.message; }
       await publish();
     }
+    startupTrace?.phase('recovery');
     if (recover) { await migrateRuntime(); await recoverCodexUpdate(); }
     try { await reconnectEndpointDesktop(); }
     catch (error) { await log(`Codex 桌面端口重连暂未完成：${error.message}`); }
@@ -831,9 +873,16 @@ export async function startHost(options = {}) {
     } catch (error) { await log(`桌面控制检查失败：${error.message}`); reply(409, { error: error.message, ...(error.code === 'SHARED_CODEX_RUNNING' ? { code: error.code } : {}) }); }
   });
   await publish();
+  startup.phase('controlListener');
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
-  await atomicJson(path.join(directory, 'host-identity.json'), { pid: ownIdentity.pid, exe: ownIdentity.exe, startedAt: ownIdentity.startedAt });
-  await atomicJson(path.join(directory, 'host-control.json'), { port, token, pid: process.pid, root, dataDir });
+  startup.phase('controlFiles');
+  try {
+    await atomicJson(path.join(directory, 'host-identity.json'), { pid: ownIdentity.pid, exe: ownIdentity.exe, startedAt: ownIdentity.startedAt });
+    await atomicJson(path.join(directory, 'host-control.json'), { port, token, pid: process.pid, root, dataDir });
+  } catch (error) {
+    server.close(); server.closeAllConnections();
+    throw error;
+  }
   await log('桌面后台已启动；不会在 Windows 登录时自动启动。');
   const interval = setInterval(() => {
     // A file copy or checksum can outlast several polls. Keep reporting
@@ -851,7 +900,11 @@ export async function startHost(options = {}) {
     }).catch(() => {});
   }, options.pollMs || 5_000);
   server.once('close', () => clearInterval(interval));
-  void serialized(tick).catch(error => log(error.message));
+  void serialized(async () => {
+    try { await tick({ startupTrace: startup }); }
+    catch (error) { await startup.finish('首轮检查失败', error); return; }
+    await startup.finish(`首轮完成（relay=${components.relay.state}, runtime=${components.runtime.state}, bridge=${components.bridge.state}）`);
+  });
   return { server, root, dataDir, whenIdle: () => busy || Promise.resolve() };
 }
 
