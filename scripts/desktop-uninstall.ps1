@@ -9,6 +9,9 @@ $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 if ($InstallDir -eq [IO.Path]::GetPathRoot($InstallDir).TrimEnd('\')) { throw '安装目录无效。' }
 $productRoot = Join-Path $InstallDir 'resources\product'
 $appExe = Join-Path $InstallDir 'Feishu Codex.exe'
+$nodeExe = Join-Path $InstallDir 'resources\node\node.exe'
+$notifyScript = Join-Path $productRoot 'build\server\notify-mcp.js'
+$consoleHostExe = Join-Path ([Environment]::SystemDirectory) 'conhost.exe'
 $DataDir = [IO.Path]::GetFullPath($DataDir)
 $taskName = 'Feishu Codex Desktop Host'
 $ownedTask = $null
@@ -34,7 +37,7 @@ function Find-OwnedTask {
     $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
     if (-not $task -or @($task.Actions).Count -ne 1) { return $null }
     $action = $task.Actions[0]
-    $expected = '//B //NoLogo "' + (Join-Path $productRoot 'scripts\desktop-host.vbs') + '" "' + $productRoot + '" "' + (Join-Path $InstallDir 'resources\node\node.exe') + '" "' + $DataDir + '"'
+    $expected = '//B //NoLogo "' + (Join-Path $productRoot 'scripts\desktop-host.vbs') + '" "' + $productRoot + '" "' + $nodeExe + '" "' + $DataDir + '"'
     $current = [Security.Principal.WindowsIdentity]::GetCurrent()
     if ($action.Execute -ine (Join-Path $env:SystemRoot 'System32\wscript.exe') -or $action.WorkingDirectory -ine $productRoot -or $action.Arguments -ine $expected) { return $null }
     $owner = [string]$task.Principal.UserId
@@ -44,6 +47,100 @@ function Find-OwnedTask {
     }
     if ($owner -ne $current.User.Value) { return $null }
     return $task
+}
+
+function Get-InstallProcesses($Snapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)) {
+    $Snapshot | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $appExe -or $_.ExecutablePath.StartsWith($InstallDir + '\resources\', [StringComparison]::OrdinalIgnoreCase)) }
+}
+function Format-ProcessList($Processes) {
+    return ($Processes | ForEach-Object { '{0} (PID {1})' -f $_.Name, $_.ProcessId }) -join ', '
+}
+function Test-NotifyLeaf($Process, $Snapshot) {
+    if (-not [string]::Equals($Process.ExecutablePath, $nodeExe, [StringComparison]::OrdinalIgnoreCase) -or -not $Process.CreationDate -or -not $Process.CommandLine) { return $false }
+    foreach ($child in $Snapshot) {
+        if ($child.ParentProcessId -ne $Process.ProcessId) { continue }
+        # A hidden Windows console may attach its own system conhost to Node.
+        # Verify it is a leaf and leave its lifetime to Windows.
+        if (-not [string]::Equals($child.ExecutablePath, $consoleHostExe, [StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($child.Name, 'conhost.exe', [StringComparison]::OrdinalIgnoreCase) -or
+            -not $child.CreationDate -or $child.CreationDate -lt $Process.CreationDate) { return $false }
+        foreach ($item in $Snapshot) {
+            if ($item.ParentProcessId -eq $child.ProcessId) { return $false }
+        }
+    }
+    if (-not ('FeishuInstaller.NotifyCommand' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace FeishuInstaller {
+    public static class NotifyCommand {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr CommandLineToArgvW(string command, out int count);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        public static bool Matches(string command, string node, string script) {
+            int count;
+            IntPtr argv = CommandLineToArgvW(command, out count);
+            if (argv == IntPtr.Zero) return false;
+            try {
+                return count == 2 &&
+                    String.Equals(Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv)), node, StringComparison.OrdinalIgnoreCase) &&
+                    String.Equals(Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, IntPtr.Size)), script, StringComparison.OrdinalIgnoreCase);
+            } finally { LocalFree(argv); }
+        }
+    }
+}
+'@
+    }
+    return [FeishuInstaller.NotifyCommand]::Matches($Process.CommandLine, $nodeExe, $notifyScript)
+}
+function Stop-NotifyLeaf($Candidate, $WaitDeadline) {
+    $identity = Get-ProcessIdentity $Candidate
+    $handle = Get-Process -Id $identity.pid -ErrorAction SilentlyContinue
+    if (-not $handle) { return }
+    $refusal = '无法安全退出通知 MCP，操作已取消：' + (Format-ProcessList $Candidate)
+    try {
+        # Retain this specific process while re-reading its command and children.
+        $null = $handle.Handle
+        if ($handle.HasExited) { return }
+        $snapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        $live = $snapshot | Where-Object ProcessId -eq $identity.pid
+        $ticks = $handle.StartTime.ToUniversalTime().Ticks
+        if ($handle.Id -ne $identity.pid -or -not [string]::Equals($handle.Path, $identity.exe, [StringComparison]::OrdinalIgnoreCase) -or
+            ($ticks - ($ticks % 10)) -ne $Candidate.CreationDate.ToUniversalTime().Ticks -or
+            -not (Test-ProcessIdentity $identity $live) -or
+            -not [string]::Equals($Candidate.CommandLine, $live.CommandLine, [StringComparison]::Ordinal) -or
+            -not (Test-NotifyLeaf $live $snapshot)) {
+            throw $refusal
+        }
+        $handle.Kill()
+        $wait = [Math]::Max(0, [int]($WaitDeadline - [DateTime]::UtcNow).TotalMilliseconds)
+        [void]$handle.WaitForExit($wait)
+    } catch {
+        if (-not $handle.HasExited) { throw $refusal }
+        return
+    } finally { $handle.Dispose() }
+    Write-UninstallLog ('已请求退出本安装的通知 MCP：' + (Format-ProcessList $Candidate))
+}
+function Confirm-InstallProcessesStopped {
+    $snapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $remaining = @(Get-InstallProcesses $snapshot)
+    if ($remaining.Count -and $Phase -in @('Prepare', 'Cleanup')) {
+        $unknown = @($remaining | Where-Object { -not (Test-NotifyLeaf $_ $snapshot) })
+        if ($unknown.Count) { throw ('安装目录仍被进程使用，请关闭后重试：' + (Format-ProcessList $unknown)) }
+        $waitDeadline = [DateTime]::UtcNow.AddSeconds(2)
+        foreach ($candidate in $remaining) { Stop-NotifyLeaf $candidate $waitDeadline }
+        $remaining = @(Get-InstallProcesses)
+    }
+    if ($remaining.Count) { throw ('安装目录仍被进程使用，请关闭后重试：' + (Format-ProcessList $remaining)) }
+    if ($Phase -in @('Prepare', 'Cleanup')) {
+        # The old uninstaller also checks for open executables. Refuse a gateway
+        # that immediately respawns its helper instead of repeatedly killing it.
+        Start-Sleep -Milliseconds 1500
+        $remaining = @(Get-InstallProcesses)
+        if ($remaining.Count) { throw ('安装目录再次被进程使用，请暂停占用后重试：' + (Format-ProcessList $remaining)) }
+    }
 }
 
 try {
@@ -130,8 +227,7 @@ try {
         }
         Stop-OwnedProcessTree $serviceTrees
     }
-    $remaining = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath -ieq $appExe -or $_.ExecutablePath.StartsWith($InstallDir + '\resources\', [StringComparison]::OrdinalIgnoreCase)) })
-    if ($remaining.Count) { throw '安装目录仍被进程使用，已取消卸载。请关闭应用后重试。' }
+    Confirm-InstallProcessesStopped
     if ($ownedTask) {
         if (-not (Find-OwnedTask)) { throw '后台启动项已变化，已取消清理。' }
         Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
