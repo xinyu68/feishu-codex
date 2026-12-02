@@ -46,6 +46,19 @@ test('reused PID records retire only for confirmed unrelated processes on free p
   assert.equal(canRetireReusedIdentity(expected, { ...unrelated, commandLine: 'node.exe C:\\bridge.js' }, 'C:\\bridge.js', []), false);
 });
 
+test('an unreadable image path requires a distinct CIM image name and a newer creation time', () => {
+  const saved = { pid: 4960, exe: 'C:\\runtime\\codex.exe', startedAt: '2026-11-29T10:00:18.5432100Z' };
+  const live = { pid: 4960, name: 'wetype_service.exe', exe: '', commandLine: '', startedAt: '2026-12-02T01:24:15.1234560Z' };
+  assert.equal(canRetireReusedIdentity(saved, live, null, []), true);
+  assert.equal(canRetireReusedIdentity(saved, live, null, [{ pid: live.pid }]), false);
+  for (const changes of [{ pid: live.pid + 1 }, { name: 'CODEX.EXE' }, { name: '' }, { name: 'unknown' },
+    { name: 'C:\\other\\codex.exe' }, { startedAt: saved.startedAt }, { startedAt: '' }, { startedAt: 'invalid' },
+    { startedAt: '2026-11-28T00:00:00Z' }]) {
+    assert.equal(canRetireReusedIdentity(saved, { ...live, ...changes }, null, []), false);
+  }
+  assert.equal(canRetireReusedIdentity({ ...saved, startedAt: undefined }, live, null, []), false);
+});
+
 test('supervisor backs off only confirmed exits, then requires manual retry', () => {
   let now = 0; const budget = new RestartBudget({ now: () => now });
   for (const delay of [1_000, 2_000, 4_000, 8_000]) {

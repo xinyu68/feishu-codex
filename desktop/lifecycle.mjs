@@ -35,8 +35,12 @@ export function recordedProcessState(expected, processes) {
 }
 
 export function canRetireReusedIdentity(expected, actual, entry, listeners, runtimeUrl) {
-  if (!expected || !actual || expected.pid !== actual.pid || !actual.startedAt || actual.startedAt === expected.startedAt || listeners.length) return false;
+  if (typeof expected?.exe !== 'string' || !expected.exe || !expected.startedAt || !actual || expected.pid !== actual.pid || !actual.startedAt || actual.startedAt === expected.startedAt || listeners.length) return false;
   if (actual.exe && !samePath(expected.exe, actual.exe)) return true;
+  // Windows can hide a service's path and command line while exposing its image name.
+  if (!actual.exe && typeof actual.name === 'string' && /^[^\\/:*?"<>|\x00-\x1f]+\.exe$/i.test(actual.name)
+    && path.win32.isAbsolute(expected.exe) && path.win32.basename(expected.exe).toLowerCase() !== actual.name.toLowerCase()
+    && Date.parse(actual.startedAt) > Date.parse(expected.startedAt)) return true;
   if (!actual.commandLine) return false;
   if (entry) return !matchesEntry(actual, entry);
   return runtimeUrl ? !(/\bapp-server\b/.test(actual.commandLine) && actual.commandLine.includes(runtimeUrl)) : false;
