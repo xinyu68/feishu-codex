@@ -12,6 +12,7 @@ const endpoint = () => process.platform === 'win32'
   ? `\\\\.\\pipe\\feishu-codex-relay-test-${randomUUID()}`
   : path.join(os.tmpdir(), `fc-relay-${randomUUID()}.sock`);
 const catalog = ['open_in_codex', 'list_artifacts'].map(name => ({ namespace: 'codex_app', name, description: '', inputSchema: {} }));
+const browserCatalog = [{ namespace: 'browser', name: 'open_in_codex' }];
 function frame(value: unknown) {
   const data = Buffer.from(JSON.stringify(value));
   const header = Buffer.alloc(4);
@@ -20,7 +21,7 @@ function frame(value: unknown) {
 }
 const size = (buffer: Buffer) => os.endianness() === 'LE' ? buffer.readUInt32LE(0) : buffer.readUInt32BE(0);
 
-async function fakeDesktop(options: { valid?: boolean; malformed?: boolean; silent?: boolean; split?: boolean; pipe?: string } = {}) {
+async function fakeDesktop(options: { tools?: { namespace: string; name: string }[]; malformed?: boolean; silent?: boolean; split?: boolean; pipe?: string } = {}) {
   const pipe = options.pipe ?? endpoint();
   const requests: any[] = [];
   const sockets = new Set<net.Socket>();
@@ -39,7 +40,7 @@ async function fakeDesktop(options: { valid?: boolean; malformed?: boolean; sile
         if (options.silent) continue;
         if (options.malformed) { const bad = Buffer.alloc(4); bad.writeUInt32LE(64 * 1024 * 1024); socket.write(bad); continue; }
         const response = frame({ jsonrpc: '2.0', id: message.id, result: message.method === 'tools/list'
-          ? { tools: options.valid === false ? [{ namespace: 'browser', name: 'open_in_codex' }] : catalog }
+          ? { tools: options.tools ?? catalog }
           : { echoed: message } });
         if (options.split) { socket.write(response.subarray(0, 2)); setImmediate(() => { if (!socket.destroyed) socket.write(response.subarray(2)); }); }
         else socket.write(response);
@@ -84,7 +85,7 @@ test('preferred Desktop is verified before transparent tool and cancellation for
 });
 
 test('rejects browser-only candidates without forwarding the user request', async t => {
-  const desktop = await fakeDesktop({ valid: false }); t.after(desktop.close);
+  const desktop = await fakeDesktop({ tools: browserCatalog }); t.after(desktop.close);
   const diagnostics: string[] = [];
   const relay = await startDesktopToolsRelay(endpoint(), { preferredPipePath: '', discoverPipePaths: async () => [desktop.pipe], onDiagnostic: message => diagnostics.push(message) }); t.after(() => relay.close());
   assert.equal(await exchange(relay.path, call()), null);
@@ -147,7 +148,7 @@ test('close aborts waiting clients and probe sockets and is idempotent', async t
 });
 
 test('coalesces parallel discovery and probes each candidate once', async t => {
-  const candidates = await Promise.all(Array.from({ length: 7 }, () => fakeDesktop({ valid: false })));
+  const candidates = await Promise.all(Array.from({ length: 7 }, () => fakeDesktop({ tools: browserCatalog })));
   for (const desktop of candidates) t.after(desktop.close);
   let scans = 0;
   const relay = await startDesktopToolsRelay(endpoint(), { preferredPipePath: '', discoverPipePaths: async () => { scans++; return candidates.map(value => value.pipe); } }); t.after(() => relay.close());
@@ -167,4 +168,15 @@ test('automatic Windows discovery supports current app-tools and legacy browser-
     assert.ok(desktop.requests.some(request => request.method === 'tools/list'));
     scan.mock.restore();
   }
+});
+
+test('discovers current Desktop by its attachment catalog and rejects a marker from another namespace', async t => {
+  const open = { namespace: 'codex_app', name: 'open_in_codex' };
+  const attachments = { namespace: 'codex_app', name: 'list_attachments' };
+  const current = await fakeDesktop({ tools: [open, attachments] }); t.after(current.close);
+  const other = await fakeDesktop({ tools: [open, { ...attachments, namespace: 'browser' }] }); t.after(other.close);
+  const relay = await startDesktopToolsRelay(endpoint(), { preferredPipePath: '', discoverPipePaths: async () => [other.pipe, current.pipe] });
+  t.after(() => relay.close());
+  assert.deepEqual((await exchange(relay.path, call()))?.result.echoed, call());
+  assert.deepEqual(other.requests.map(request => request.method), ['tools/list']);
 });

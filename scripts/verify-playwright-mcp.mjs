@@ -59,7 +59,7 @@ export async function verifyStdio(outputDir = path.join(root, 'artifacts', 'play
     import('@modelcontextprotocol/sdk/client/index.js'), import('@modelcontextprotocol/sdk/client/stdio.js'),
   ]);
   await fs.mkdir(outputDir, { recursive: true });
-  const config = playwrightMcpConfig({ root: productRoot, nodePath, dataDir: outputDir });
+  const config = playwrightMcpConfig({ root: productRoot, nodePath, dataDir: outputDir, isolated: true });
   const env = Object.fromEntries(['PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA', 'TEMP', 'TMP'].filter(key => process.env[key]).map(key => [key, process.env[key]]));
   const transport = new StdioClientTransport({ command: config.command, args: config.args, cwd: outputDir, env, stderr: 'pipe' });
   let stderr = '';

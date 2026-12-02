@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { playwrightMcpConfig, playwrightMcpOverrides } from '../desktop/playwright-mcp.mjs';
-import { browserChannel, installedMcpCli } from '../scripts/playwright-mcp.mjs';
+import { browserChannel, browserConnectionFlag, installedMcpCli } from '../scripts/playwright-mcp.mjs';
 import { configureBrowserMcp } from '../scripts/configure-playwright-mcp.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -28,6 +28,23 @@ test('browser discovery prefers installed Chrome, falls back to Edge, and never 
   assert.equal(browserChannel(env, value => [chrome, edge].includes(value)), 'chrome');
   assert.equal(browserChannel(env, value => value === edge), 'msedge');
   assert.throws(() => browserChannel(env, () => false), /未找到 Chrome/);
+});
+
+test('the installed extension enables manual tab selection, including in a secondary profile', async t => {
+  const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'feishu-browser-profiles-'));
+  t.after(() => fs.rm(userDataDir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(userDataDir, 'Default'));
+  assert.equal(await browserConnectionFlag('chrome', userDataDir), '--isolated');
+  await fs.mkdir(path.join(userDataDir, 'Profile 2', 'Extensions', 'mmlmfjhmonkocbjadbfplnigmagldckm'), { recursive: true });
+  assert.equal(await browserConnectionFlag('chrome', userDataDir), '--extension');
+});
+
+test('verification launchers can force isolation even when the extension is installed', () => {
+  const viaCli = JSON.parse(execFileSync(process.execPath,
+    [path.join(root, 'scripts/playwright-mcp.mjs'), '--config-args', '--data-dir', dataDir, '--isolated'], { encoding: 'utf8', windowsHide: true }));
+  const forced = playwrightMcpConfig({ root, nodePath: process.execPath, dataDir, isolated: true });
+  assert.deepEqual(forced.args, [path.join(root, 'scripts/playwright-mcp.mjs'), '--data-dir', dataDir, '--isolated']);
+  assert.ok(viaCli.includes(`mcp_servers.feishu_browser.args=${JSON.stringify(forced.args)}`));
 });
 
 test('relative launch paths fail before starting a browser', () => {

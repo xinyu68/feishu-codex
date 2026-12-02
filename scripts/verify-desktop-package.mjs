@@ -46,8 +46,9 @@ export async function verifyDesktopPackage(resources) {
   const code = `import path from 'node:path'; import { pathToFileURL } from 'node:url';
     for (const entry of ['desktop/host.mjs', 'build/server/server.js'])
       await import(pathToFileURL(path.join(process.argv[1], entry)).href);
-    const { installedMcpCli } = await import(pathToFileURL(path.join(process.argv[1], 'scripts/playwright-mcp.mjs')).href);
+    const { installedMcpCli, browserConnectionFlag } = await import(pathToFileURL(path.join(process.argv[1], 'scripts/playwright-mcp.mjs')).href);
     await import('node:fs/promises').then(fs => fs.access(installedMcpCli()));
+    await browserConnectionFlag('chrome');
     console.log('packaged runtime imports passed');`;
   const output = await new Promise((resolve, reject) => {
     const child = spawn(node, ['--input-type=module', '--eval', code, product], {

@@ -22,15 +22,26 @@ export function installedMcpCli() {
   return path.join(path.dirname(require.resolve('@playwright/mcp/package.json')), 'cli.js');
 }
 
+export async function browserConnectionFlag(browser, userDataDir) {
+  // Resolve the helper from the pinned MCP's own Playwright, including in the packaged app.
+  const mcpRequire = createRequire(installedMcpCli());
+  const coreDir = path.dirname(mcpRequire.resolve('playwright-core/package.json'));
+  const { isPlaywrightExtensionInstalled } = mcpRequire(path.join(coreDir, 'lib/tools/utils/extension.js'));
+  const { defaultUserDataDirForChannel } = mcpRequire('playwright-core/lib/coreBundle').utils;
+  const installed = await isPlaywrightExtensionInstalled(userDataDir ?? defaultUserDataDirForChannel(browser));
+  return installed ? '--extension' : '--isolated';
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const configOnly = argv[0] === '--config-args';
   const args = configOnly ? argv.slice(1) : argv;
-  if (args.length !== 2 || args[0] !== '--data-dir' || !path.isAbsolute(args[1])) {
-    throw new Error('Usage: playwright-mcp.mjs [--config-args] --data-dir <absolute directory>');
+  const isolated = args[2] === '--isolated';
+  if (args.length !== (isolated ? 3 : 2) || args[0] !== '--data-dir' || !path.isAbsolute(args[1])) {
+    throw new Error('Usage: playwright-mcp.mjs [--config-args] --data-dir <absolute directory> [--isolated]');
   }
   const dataDir = args[1];
   if (configOnly) {
-    console.log(JSON.stringify(playwrightMcpOverrides({ root, nodePath: process.execPath, dataDir })));
+    console.log(JSON.stringify(playwrightMcpOverrides({ root, nodePath: process.execPath, dataDir, isolated })));
     return;
   }
   const browser = browserChannel();
@@ -38,9 +49,10 @@ export async function main(argv = process.argv.slice(2)) {
   fs.mkdirSync(outputs, { recursive: true });
   const outputDir = fs.mkdtempSync(path.join(outputs, 'session-'));
   const cli = installedMcpCli();
-  // Use the bundled version with a fresh browser context. No Desktop auth
-  // bootstrap, extension, CDP connection, or personal Chrome profile is used.
-  process.argv = [process.execPath, cli, '--browser', browser, '--isolated', '--output-dir', outputDir];
+  const connectionFlag = isolated ? '--isolated' : await browserConnectionFlag(browser);
+  // Let the user choose the tabs for this client even if another client uses a token.
+  if (connectionFlag === '--extension') delete process.env.PLAYWRIGHT_MCP_EXTENSION_TOKEN;
+  process.argv = [process.execPath, cli, '--browser', browser, connectionFlag, '--output-dir', outputDir];
   await import(pathToFileURL(cli).href);
 }
 

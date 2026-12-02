@@ -131,7 +131,7 @@ function isDesktopCatalog(value: unknown, requestId: string): boolean {
     if (!tool || typeof tool !== 'object' || tool.namespace !== 'codex_app' || typeof tool.name !== 'string') return [];
     return [tool.name];
   }));
-  return names.has('open_in_codex') && names.has('list_artifacts');
+  return names.has('open_in_codex') && (names.has('list_attachments') || names.has('list_artifacts'));
 }
 
 function probeDesktopPipe(pipe: string, timeoutMs: number, signal: AbortSignal): Promise<boolean> {

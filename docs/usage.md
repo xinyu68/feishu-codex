@@ -98,7 +98,9 @@ Codex 商店版更新后，应用会自动重新识别版本并恢复飞书连�
 
 应用使用安装包中的固定版本依赖和 Node 启动服务，不在启动时运行 `npx` 下载，也不依赖 Codex 临时缓存目录。自动选用已安装的 Chrome，其次为 Microsoft Edge；两个都没有时明确报错，请先安装一个浏览器。Codex 更新后重新启动后台时，会重新带上同一项 MCP 配置。
 
-默认打开可见浏览器窗口。每个 MCP 连接使用独立的临时浏览器上下文，不接管日常 Chrome 标签页，不复用其登录状态；连接结束后登录状态不保留，需要时在该浏览器中手动登录。共享启动和独立启动使用同一 Playwright MCP 时能力相同，但与 Codex 原生浏览器的授权、标签页和登录状态不同。截图和浏览器输出保存在应用数据目录的 `browser-artifacts/session-*` 中。
+所选浏览器已安装微软 Playwright Extension 时，首次使用浏览器工具会打开扩展的连接页面。选中已有标签页并确认后，飞书任务即可接着使用该页的登录状态和筛选条件。同一次连接内可以继续操作选中的页面。建立新连接时重新选择。扩展可以从 [Chrome 应用商店](https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm) 安装。
+
+所选浏览器未安装扩展时，每个连接会启动独立的临时浏览器，登录状态随连接结束而清除。截图和浏览器输出保存在应用数据目录的 `browser-artifacts/session-*` 中。
 
 源码启动沿用 `npm run dev:desktop`；正式安装包自动包含服务。旧版已启动的后台不会因修改源码而自动切换，正常重新启动新版应用后生效，不会为了加载工具中断进行中的任务。
 

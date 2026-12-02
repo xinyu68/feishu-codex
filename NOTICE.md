@@ -20,4 +20,4 @@ Electron, Node.js, React, the Feishu SDK and other dependencies retain their own
 
 The Feishu Codex application icon is project-specific, AI-assisted artwork, included under this project's MIT terms. It is not an official Codex or Feishu logo. Source artwork and its design prompt are in `desktop/assets/`.
 
-Microsoft Playwright MCP and Playwright are distributed under Apache-2.0. Their licenses and notices are included with the production dependencies. The browser integration uses a separate browser context and does not implement or replace OpenAI Desktop authorization.
+Microsoft Playwright MCP and Playwright are distributed under Apache-2.0. Their licenses and notices are included with the production dependencies. The browser integration uses the Playwright Extension for user-selected tabs when installed and an isolated browser context otherwise.

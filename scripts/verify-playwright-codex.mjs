@@ -49,7 +49,7 @@ async function connectStandalone(codex, outputDir) {
   await fs.mkdir(codexHome, { recursive: true });
   const env = Object.fromEntries(['PATH', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'COMSPEC', 'PATHEXT', 'HOMEDRIVE', 'HOMEPATH'].filter(key => process.env[key]).map(key => [key, process.env[key]]));
   env.CODEX_HOME = codexHome;
-  const args = ['app-server', '--listen', 'stdio://', ...playwrightMcpOverrides({ root, nodePath: process.execPath, dataDir: outputDir })];
+  const args = ['app-server', '--listen', 'stdio://', ...playwrightMcpOverrides({ root, nodePath: process.execPath, dataDir: outputDir, isolated: true })];
   const child = spawn(codex, args, { cwd: outputDir, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', data => { stderr = (stderr + data).slice(-4000); });
@@ -74,15 +74,26 @@ async function verifyRuntime(connection, outputDir) {
   try {
     await rpc.call('initialize', { clientInfo: { name: 'feishu-browser-verification', version: '1.0.0' }, capabilities: { experimentalApi: true } });
     rpc.notify('initialized');
-    // Ephemeral threads never add a chat to the user's saved history. No model
-    // request, official client impersonation, or Desktop authorization is used.
-    const started = await rpc.call('thread/start', { cwd: outputDir, ephemeral: true });
+    const { config } = await rpc.call('config/read', { cwd: outputDir, includeLayers: false });
+    const installed = config.mcp_servers?.feishu_browser;
+    const args = installed?.args;
+    if (!installed?.command || installed.enabled === false || !Array.isArray(args) ||
+        !args[0] || !path.isAbsolute(args[0]) || path.basename(args[0]) !== 'playwright-mcp.mjs' ||
+        args[1] !== '--data-dir' || !args[2] || !path.isAbsolute(args[2])) {
+      throw new Error('The configured feishu_browser launcher does not support isolated verification.');
+    }
+    // A separate thread-local MCP name keeps test navigation away from the user's browser.
+    const serverName = 'feishu_browser_verification';
+    if (config.mcp_servers[serverName]) throw new Error(`The verification server name ${serverName} is already in use.`);
+    const verification = { command: installed.command, args: [...args.slice(0, 3), '--isolated'] };
+    const started = await rpc.call('thread/start', { cwd: outputDir, ephemeral: true,
+      config: { [`mcp_servers.${serverName}`]: verification } });
     threadId = started.thread.id;
-    const status = await rpc.call('mcpServerStatus/list', { serverName: 'feishu_browser', threadId });
-    const server = status.data.find(item => item.name === 'feishu_browser');
+    const status = await rpc.call('mcpServerStatus/list', { serverName, threadId });
+    const server = status.data.find(item => item.name === serverName);
     if (!server || server.toolsError || !Object.keys(server.tools).length) throw new Error(`MCP unavailable: ${JSON.stringify(server)}`);
     const result = await verifyBrowser({ tools: Object.values(server.tools), outputDir,
-      call: (tool, args) => rpc.call('mcpServer/tool/call', { server: 'feishu_browser', threadId, tool, arguments: args }) });
+      call: (tool, args) => rpc.call('mcpServer/tool/call', { server: serverName, threadId, tool, arguments: args }) });
     result.server = server.serverInfo;
     result.connection = server.runtimeStatus;
     await fs.writeFile(path.join(outputDir, 'report.json'), JSON.stringify(result, null, 2));
