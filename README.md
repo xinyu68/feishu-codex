@@ -23,7 +23,7 @@
 
 > Continue your local Codex conversations from Feishu. Review progress on your phone and pick up the same thread on Windows.
 
-以下说明和截图使用演示数据，对应 `main` 分支，已发布的 Windows 安装包请参阅 [v1.0.12 使用说明](https://github.com/xinyu68/feishu-codex/tree/v1.0.12#readme)。
+已安装旧版的用户可以在应用内点击「检查更新」。[查看 v1.0.13 的变化](CHANGELOG.md#1013--2026-12-19)。以下截图使用演示数据。
 
 ![运行记录，按群聊、发起人或任务内容查找，并查看耗时和结果](docs/images/records.png)
 
