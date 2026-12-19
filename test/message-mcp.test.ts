@@ -11,28 +11,23 @@ import { startServer } from '../src/server.js';
 import { Store } from '../src/store.js';
 import { DefaultMessageSender } from '../src/message-sender.js';
 import { sendMessageToFeishu } from '../src/message-client.js';
-import { MESSAGE_CONNECTION_PATH, MESSAGE_SEND_PATH } from '../src/message-request.js';
+import { GROUP_CONTEXT_PATH, MESSAGE_CONNECTION_PATH, MESSAGE_SEND_PATH } from '../src/message-request.js';
 import { conversationKey } from '../src/routing.js';
 import type { CodexRuntime, FeishuSendOptions, FeishuTransport, MessageCard } from '../src/types.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const target = { chatId: conversationKey('notify', 'oc_private_b'), actorId: 'ou_b', botAppId: 'cli_notificationb' };
+const target = { chatId: conversationKey('default', 'oc_private_b'), actorId: 'ou_b', botAppId: 'cli_notificationb' };
 async function until(check: () => boolean) {
   const deadline = Date.now() + 5000;
   while (!check() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
   assert.ok(check(), 'Expected operation did not finish');
 }
-async function fixture(t: test.TestContext, hermesBots = 0) {
+async function fixture(t: test.TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-message-mcp-'));
   const seed = new Store(dir);
-  seed.saveConfig({ appId: 'cli_chat_a', appSecret: 'a-secret', enabled: true, botName: '当前机器人', allowedActors: ['ou_a'], autoNotifyDesktop: false });
-  seed.saveBot('notify', { appId: target.botAppId, appSecret: 'b-secret', enabled: true, name: '默认通知', allowedActors: ['ou_b'] });
+  seed.saveConfig({appId:target.botAppId,appSecret:'b-secret',enabled:true,botName:'默认通知',allowedActors:['ou_a','ou_b'],autoNotifyDesktop:false});
   seed.conversation('oc_private_a', 'ou_a', dir, 'p2p').threadId = 'existing-a';
   seed.conversation(target.chatId, target.actorId, dir, 'p2p').threadId = 'existing-b';
-  for (let index = 1; index <= hermesBots; index++) {
-    seed.saveBot('hermes-' + index, { engine: 'hermes', appId: 'cli_hermes' + index, appSecret: 'hermes-secret', enabled: true, name: 'Hermes ' + index, allowedActors: ['ou_h' + index] });
-    seed.conversation(conversationKey('hermes-' + index, 'oc_h' + index), 'ou_h' + index, dir, 'p2p').threadId = 'hermes:existing-' + index;
-  }
   seed.saveConfig({ desktopNotificationTarget: target }); seed.save();
   const cards: Array<{ appId: string; chatId: string; card: MessageCard }> = [];
   let fail = false, hold: Promise<void> | undefined;
@@ -41,7 +36,7 @@ async function fixture(t: test.TestContext, hermesBots = 0) {
     async run() { throw new Error('Messages must not start model work'); }, async stop() {}, async release() {}, async close() {},
     async models() { return []; }, async history() { return []; }, async status() { return { available: true }; },
   };
-  const app = await startServer({ port: 0, dataDir: dir, codex: runtime, hermes: runtime,
+  const app = await startServer({ port: 0, dataDir: dir, codex: runtime,
     discovery: { projects: async () => [], threads: async () => [] },
     feishu: { createTransport(options) { return {
       async start() { connected.add(options.appId); options.onStatus('connected'); }, async close() {},
@@ -56,7 +51,7 @@ async function fixture(t: test.TestContext, hermesBots = 0) {
     }; } },
   });
   t.after(async () => { await app.close(); assert.equal(path.dirname(dir), os.tmpdir()); assert.ok(path.basename(dir).startsWith('feishu-message-mcp-')); fs.rmSync(dir, { recursive: true, force: true }); });
-  await until(() => connected.size === 2 + hermesBots);
+  await until(() => connected.size === 1);
   const base = `http://127.0.0.1:${app.port}`;
   const message = { text: '中文进度：调查已完成第一步。', title: '阶段结果', request_id: 'message-test-0001' };
   return { app, dir, base, cards, message, options: { port: app.port }, fail: () => { fail = true; }, hold: (promise: Promise<void>) => { hold = promise; } };
@@ -96,9 +91,9 @@ test('missing, revoked, replaced and disconnected default targets fail without f
   for (const kind of ['missing', 'revoked', 'replaced', 'disabled']) await t.test(kind, async t => {
     const f = await fixture(t);
     if (kind === 'missing') f.app.store.saveConfig({ desktopNotificationTarget: null });
-    if (kind === 'revoked') f.app.store.saveBot('notify', { allowedActors: [] });
-    if (kind === 'replaced') f.app.store.saveBot('notify', { appId: 'cli_replaced' });
-    if (kind === 'disabled') f.app.store.saveBot('notify', { enabled: false });
+    if (kind === 'revoked') f.app.store.saveBot('default', { allowedActors: [] });
+    if (kind === 'replaced') f.app.store.saveBot('default', { appId: 'cli_replaced' });
+    if (kind === 'disabled') f.app.store.saveBot('default', { enabled: false });
     await assert.rejects(sendMessageToFeishu(f.message, f.options), /默认通知/);
     assert.equal(f.cards.length, 0); assert.equal(Object.keys(f.app.store.state.messageSends).length, 0);
   });
@@ -122,7 +117,7 @@ test('a changed default before network dispatch invalidates the captured recipie
   const f = await fixture(t); let release!: () => void; f.hold(new Promise(resolve => { release = resolve; }));
   const result = sendMessageToFeishu(f.message, f.options);
   await until(() => Object.keys(f.app.store.state.messageSends).length === 1);
-  f.app.store.saveConfig({ desktopNotificationTarget: { chatId: 'oc_private_a', actorId: 'ou_a', botAppId: 'cli_chat_a' } });
+  f.app.store.saveConfig({ desktopNotificationTarget: { chatId: 'oc_private_a', actorId: 'ou_a', botAppId: target.botAppId } });
   release(); await assert.rejects(result, /未确认/); assert.equal(f.cards.length, 0);
 });
 
@@ -139,6 +134,14 @@ test('MCP-only HTTP routes reject browsers, forged auth, arbitrary recipients an
   const headers = { 'Content-Type': 'application/json', 'X-Feishu-Mcp-Token': connection.token };
   assert.equal((await fetch(f.base + MESSAGE_SEND_PATH, { method: 'POST', headers: { ...headers, Origin: f.base }, body: JSON.stringify(f.message) })).status, 403);
   assert.equal((await fetch(f.base + MESSAGE_SEND_PATH, { method: 'POST', headers, body: JSON.stringify({ ...f.message, chatId: 'oc_foreign' }) })).status, 400);
+  const context = (body: object, extra: Record<string, string> = {}) => fetch(f.base + GROUP_CONTEXT_PATH, {
+    method: 'POST', headers: { ...headers, ...extra }, body: JSON.stringify(body),
+  });
+  const input = { threadId: 'existing-a', turnId: 'turn-a' };
+  assert.equal((await context(input, { Origin: f.base })).status, 403);
+  assert.equal((await context(input, { 'X-Feishu-Mcp-Token': state.csrfToken })).status, 403);
+  assert.equal((await context({ ...input, chatId: 'oc_foreign' })).status, 400);
+  assert.equal((await context(input)).ok, false, 'a private thread binding alone cannot authorize a group read');
   assert.equal(f.cards.length, 0);
 });
 
@@ -156,9 +159,9 @@ test('timeouts and shutdown promptly cancel pending publication and keep uncerta
   assert.equal(publication?.canSend?.(), false);
 });
 
-test('both real MCP subprocesses immediately return acknowledged sends and report duplicate requests', async t => {
-  const f = await fixture(t, 1);
-  for (const mode of ['codex', 'hermes']) {
+test('the MCP subprocess immediately return acknowledged sends and report duplicate requests', async t => {
+  const f = await fixture(t);
+  for (const mode of ['codex']) {
     const child = spawn(process.execPath, ['--import', 'tsx', path.join(root, 'src/notify-mcp.ts')], {
       env: { ...process.env, FEISHU_CODEX_MCP_MODE: mode, FEISHU_CODEX_PORT: String(f.app.port) }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -172,12 +175,12 @@ test('both real MCP subprocesses immediately return acknowledged sends and repor
     assert.ok(replies.find(r => r.id === 'list').result.tools.some((tool: any) => tool.name === 'send_message_to_feishu'));
     assert.equal(replies.find(r => r.id === 'send').result.structuredContent.status, 'sent');
     assert.equal(replies.find(r => r.id === 'send').result.isError, false);
-    assert.equal(replies.find(r => r.id === 'send').result.structuredContent.botName, mode === 'hermes' ? 'Hermes 1' : '默认通知');
+    assert.equal(replies.find(r => r.id === 'send').result.structuredContent.botName, '默认通知');
     send({ id: 'again', method: 'tools/call', params: { name: 'send_message_to_feishu', arguments: { ...f.message, request_id: `message-${mode}-0001` } } });
     await until(() => replies.length === 3);
     assert.equal(replies.find(r => r.id === 'again').result.structuredContent.deduplicated, true);
   }
-  assert.equal(f.cards.length, 2);
+  assert.equal(f.cards.length, 1);
 });
 
 test('invalid messages do not make network calls and connection redirects cannot receive a message', async t => {
@@ -194,96 +197,53 @@ test('invalid messages do not make network calls and connection redirects cannot
   assert.equal(requests, 1);
 });
 
-test('Hermes notifications prefer their own bot without changing the global Codex default or bindings', async t => {
-  const f = await fixture(t, 1);
-  const before = structuredClone(f.app.store.state.conversations);
-  const result = await sendMessageToFeishu(f.message, { ...f.options, engine: 'hermes' });
-  assert.equal(result.botName, 'Hermes 1');
-  assert.equal(f.cards[0]!.appId, 'cli_hermes1');
-  assert.equal(f.cards[0]!.chatId, 'oc_h1');
-  assert.deepEqual(f.app.store.config.desktopNotificationTarget, target);
-  assert.deepEqual(f.app.store.state.conversations, before);
-  const duplicate = await sendMessageToFeishu(f.message, f.options);
-  assert.equal(duplicate.deduplicated, true);
-  assert.equal(duplicate.botName, 'Hermes 1');
-  assert.equal(f.cards.length, 1, 'changing the caller cannot repeat or redirect the same request');
-});
-
-test('Hermes uses its own explicit default among multiple bots, and never the Codex default', async t => {
-  const f = await fixture(t, 2);
-  const chosen = { chatId: conversationKey('hermes-2', 'oc_h2'), actorId: 'ou_h2', botAppId: 'cli_hermes2' };
-  f.app.store.saveConfig({ hermesNotificationTarget: chosen });
-  const result = await sendMessageToFeishu(f.message, { ...f.options, engine: 'hermes' });
-  assert.equal(result.botName, 'Hermes 2');
-  assert.equal(f.cards[0]!.appId, chosen.botAppId);
-  assert.deepEqual(f.app.store.config.desktopNotificationTarget, target);
-});
-
-test('Hermes missing or explicitly cleared defaults never fall back to Codex', async t => {
-  for (const count of [0, 1, 2]) {
-    const f = await fixture(t, count);
-    f.app.store.saveConfig({ hermesNotificationTarget: null });
-    await assert.rejects(sendMessageToFeishu(f.message, { ...f.options, engine: 'hermes' }), /Hermes 默认通知/);
-    assert.deepEqual(f.cards, []);
+test('group context MCP accepts only Codex metadata and forwards no model-selected chat or thread', async t => {
+  const token = 'e'.repeat(64);
+  const threadId = '00000000-0000-7000-8000-000000000001';
+  const turnId = '00000000-0000-7000-8000-000000000002';
+  const context = { thread_id: threadId, turn_id: turnId };
+  const meta = { threadId, 'x-codex-turn-metadata': context, callId: 'call_42' };
+  const calls: unknown[] = [];
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.method === 'GET' && req.url === MESSAGE_CONNECTION_PATH) {
+      res.end(JSON.stringify({ name: 'feishu-codex-message', token })); return;
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    calls.push({ method: req.method, url: req.url, token: req.headers['x-feishu-mcp-token'], input: JSON.parse(body) });
+    if (calls.length > 1) res.writeHead(403).end(JSON.stringify({ error: 'internal ' + token }));
+    else res.end(JSON.stringify({ text: '相关消息正文' }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address(); assert.ok(address && typeof address === 'object');
+  const child = spawn(process.execPath, ['--import', 'tsx', path.join(root, 'src/notify-mcp.ts')], {
+    env: { ...process.env, FEISHU_CODEX_PORT: String(address.port), CODEX_THREAD_ID: threadId }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => child.kill());
+  const replies: any[] = [];
+  createInterface({ input: child.stdout }).on('line', line => replies.push(JSON.parse(line)));
+  const call = async (_meta?: object, args = {}) => {
+    const id = replies.length + 1;
+    child.stdin.write(JSON.stringify({ id, method: 'tools/call', params: { name: 'get_group_context', arguments: args, _meta } }) + '\n');
+    await until(() => replies.length === id);
+    return replies.at(-1);
+  };
+  for (const metadata of [undefined, { threadId }, { 'x-codex-turn-metadata': context },
+    { ...meta, threadId: turnId }, { ...meta, 'x-codex-turn-metadata': { thread_id: threadId } }]) {
+    const reply = await call(metadata);
+    assert.ok(reply.error || reply.result?.isError, 'missing or inconsistent Codex context');
   }
-  const f = await fixture(t, 1);
-  f.app.store.saveConfig({ desktopNotificationTarget: null });
-  assert.equal((await sendMessageToFeishu(f.message, { ...f.options, engine: 'hermes' })).botName, 'Hermes 1');
-  await assert.rejects(sendMessageToFeishu({ ...f.message, request_id: 'another-0001' }, f.options), /Codex 默认通知/);
-});
-
-test('unavailable Hermes defaults fail without changing destination before or after claim', async t => {
-  for (const change of ['disabled', 'revoked', 'group']) {
-    const f = await fixture(t, 1);
-    const id = conversationKey('hermes-1', 'oc_h1');
-    if (change === 'disabled') f.app.store.saveBot('hermes-1', { enabled: false });
-    if (change === 'revoked') f.app.store.saveBot('hermes-1', { allowedActors: [] });
-    if (change === 'group') f.app.store.state.conversations[id]!.chatType = 'group';
-    await assert.rejects(sendMessageToFeishu(f.message, { ...f.options, engine: 'hermes' }), /Hermes 默认通知/);
-    assert.deepEqual(f.cards, []);
+  for (const args of [{ chatId: 'oc_foreign' }, { threadId: 'other' }, { turnId: 'other' }]) {
+    const reply = await call(meta, args);
+    assert.ok(reply.error || reply.result?.isError, 'model-selected identity');
   }
-  const f = await fixture(t, 1);
-  let release!: () => void; f.hold(new Promise(resolve => { release = resolve; }));
-  const sending = sendMessageToFeishu(f.message, { ...f.options, engine: 'hermes' });
-  await until(() => Object.keys(f.app.store.state.messageSends).length === 1);
-  f.app.store.saveBot('hermes-1', { allowedActors: [] });
-  release();
-  await assert.rejects(sending, /未确认/);
-  assert.deepEqual(f.cards, [], 'a claimed Hermes message must never be rerouted to Codex');
-});
-
-test('management API validates each default against its own engine and saves both atomically', async t => {
-  const f = await fixture(t, 2);
-  const state = await fetch(f.base + '/api/state').then(r => r.json()) as any;
-  assert.equal(state.notificationTargets.filter((item: any) => item.engine === 'hermes').length, 2);
-  const chosen = { chatId: conversationKey('hermes-2', 'oc_h2'), actorId: 'ou_h2', botAppId: 'cli_hermes2' };
-  const save = (body: unknown) => fetch(f.base + '/api/config', { method: 'PUT',
-    headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': state.csrfToken }, body: JSON.stringify(body) });
-  assert.equal((await save({ hermesNotificationTarget: chosen })).status, 200);
-  assert.deepEqual(f.app.store.config.hermesNotificationTarget, chosen);
-  for (const patch of [
-    { hermesNotificationTarget: target },
-    { desktopNotificationTarget: chosen },
-    { desktopNotificationTarget: null, hermesNotificationTarget: { ...chosen, actorId: 'ou_unknown' } },
-    { hermesNotificationTarget: { ...chosen, extra: true } },
-  ]) {
-    assert.equal((await save(patch)).status, 400);
-    assert.deepEqual(f.app.store.config.desktopNotificationTarget, target);
-    assert.deepEqual(f.app.store.config.hermesNotificationTarget, chosen);
-  }
-  assert.equal((await save({ desktopNotificationTarget: null })).status, 200);
-  assert.deepEqual(f.app.store.config.hermesNotificationTarget, chosen);
-  assert.equal((await save({ hermesNotificationTarget: null })).status, 200);
-  assert.equal(new Store(f.app.store.dir).config.hermesNotificationTarget, null);
-});
-
-test('MCP source hints cannot inject an arbitrary recipient or an unsupported engine', async t => {
-  const f = await fixture(t, 1);
-  const { token } = await fetch(f.base + MESSAGE_CONNECTION_PATH).then(r => r.json()) as { token: string };
-  const response = await fetch(f.base + MESSAGE_SEND_PATH, { method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Feishu-Mcp-Token': token, 'X-Feishu-Mcp-Engine': 'other' },
-    body: JSON.stringify(f.message) });
-  assert.equal(response.status, 400);
-  await assert.rejects(sendMessageToFeishu({ ...f.message, engine: 'hermes' }, f.options), /只接受/);
-  assert.deepEqual(f.cards, []);
+  assert.deepEqual(calls, []);
+  const reply = await call(meta);
+  assert.match(reply.result.content[0].text, /相关消息正文/);
+  assert.deepEqual(calls, [{ method: 'POST', url: GROUP_CONTEXT_PATH, token, input: { threadId, turnId } }]);
+  assert.equal((await call(meta)).result.isError, true);
+  assert.equal(calls.length, 2, 'a denied read must not be retried');
+  assert.ok(!JSON.stringify(replies).includes(token));
 });

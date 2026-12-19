@@ -7,22 +7,23 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import * as Lark from '@larksuiteoapi/node-sdk';
-import type { ConnectionStatus, FeishuOptions, FeishuSendOptions, FeishuTransport, InboundMessage, MessageCard } from './types.js';
+import type { PermissionInput } from './feishu-permissions.js';
+import type { ConnectionStatus, FeishuOptions, FeishuSendOptions, FeishuTransport, GroupEvent, GroupInfo, InboundMessage, MessageCard } from './types.js';
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_OUTBOUND_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_OUTBOUND_FILE_BYTES = 30 * 1024 * 1024;
 const MAX_QUOTED_TEXT = 12_000;
 const MAX_POST_ATTACHMENTS = 8;
-const COMMAND_NAMES = new Set(['help', 'project', 'session', 'sessions', 'new', 'stop', 'model', 'effort', 'approve', 'reject', 'deny', 'answer', 'status', 'usage', 'notification']);
+const COMMAND_NAMES = new Set(['help', 'project', 'session', 'sessions', 'new', 'stop', 'model', 'effort', 'approve', 'reject', 'deny', 'answer', 'status', 'usage', 'notification', 'recent', 'resume', 'tasks', 'task', 'return', 'result', 'choice', 'more']);
 const MULTI_MENTION_COMMANDS = new Set(['new', 'status', 'stop', 'session']);
 const MENU_COMMANDS: Record<string, string> = {
   'codex.workbench': '/help', 'codex.project': '/project', 'codex.session': '/session',
-  'codex.new': '/new', 'codex.stop': '/stop',
+  'codex.recent': '/recent', 'codex.tasks': '/tasks', 'codex.new': '/new', 'codex.stop': '/stop',
 };
 type Attachment = { type: 'image' | 'file'; key: string; name?: string };
-type NormalizedMessage = { message: InboundMessage; attachment?: Attachment; attachments?: Attachment[]; observation?: boolean };
-type MessageParsingOptions = { botOpenId?: string; observeGroup?: boolean };
+type NormalizedMessage = { message: InboundMessage; attachment?: Attachment; attachments?: Attachment[] };
+type MessageParsingOptions = { botOpenId?: string };
 type Dependencies = {
   api?: Lark.Client;
   ws?: Pick<Lark.WSClient, 'start' | 'close'>;
@@ -121,23 +122,15 @@ export function parseMessageEvent(input: unknown, options: MessageParsingOptions
   if (!actorId || !message.message_id || !message.chat_id) return;
   const isGroup = message.chat_type === 'group';
   // Group delivery must never turn into reply-all when bot identity is unavailable.
-  if (isGroup && !options.botOpenId) return;
-  const mentioned = !!options.botOpenId && (message.mentions ?? []).some(mention => mention.id?.open_id === options.botOpenId);
-  const observation = isGroup && !mentioned;
-  if (observation && !options.observeGroup) return;
-  if (observation && !['text', 'post'].includes(message.message_type)) return;
+  if (isGroup && (!options.botOpenId || !message.mentions?.some(mention => mention.id?.open_id === options.botOpenId))) return;
   let content: Record<string, unknown>;
   try { content = JSON.parse(message.content) as Record<string, unknown>; } catch { return; }
   if (!content || typeof content !== 'object' || Array.isArray(content)) return;
   const base: InboundMessage = { id: message.message_id, chatId: message.chat_id, actorId, text: '', chatType: message.chat_type };
-  // Identity links come only from the authenticated event envelope, never from
-  // message text or quoted content supplied by a participant.
-  const actorUnionId = event.sender.sender_id?.union_id;
-  const actorUserId = event.sender.sender_id?.user_id;
-  const actorTenantKey = event.sender.tenant_key;
-  if (typeof actorUnionId === 'string' && actorUnionId.trim()) base.actorUnionId = actorUnionId.trim();
-  if (typeof actorUserId === 'string' && actorUserId.trim()) base.actorUserId = actorUserId.trim();
-  if (typeof actorTenantKey === 'string' && actorTenantKey.trim()) base.actorTenantKey = actorTenantKey.trim();
+  if (isGroup && message.thread_id) {
+    base.inThread = true;
+    base.feishuThreadId = message.thread_id;
+  }
   if (message.parent_id) base.replyTo = message.parent_id;
   const senderName = (event.sender as typeof event.sender & { name?: unknown }).name;
   if (typeof senderName === 'string' && senderName.trim()) base.senderName = senderName.trim().slice(0, 100);
@@ -148,10 +141,10 @@ export function parseMessageEvent(input: unknown, options: MessageParsingOptions
     for (const mention of [...(message.mentions ?? [])].sort((a, b) => b.key.length - a.key.length)) {
       if (mention.key) body = body.split(mention.key).join('');
     }
-    if (isGroup && mentioned && !body.trim()) return { message: { ...base, mentionOnly: true } };
-    base.text = (isGroup && mentioned ? groupCommandAfterMentions(content.text, message.mentions) : undefined)
-      ?? replaceMentionKeys(content.text, message.mentions, observation ? undefined : options.botOpenId).trim();
-    return base.text ? { message: base, ...(observation ? { observation: true } : {}) } : undefined;
+    if (isGroup && !body.trim()) return { message: { ...base, mentionOnly: true } };
+    base.text = (isGroup ? groupCommandAfterMentions(content.text, message.mentions) : undefined)
+      ?? replaceMentionKeys(content.text, message.mentions, options.botOpenId).trim();
+    return base.text ? { message: base } : undefined;
   }
   if (message.message_type === 'post') {
     const post = normalizePost(content);
@@ -174,24 +167,22 @@ export function parseMessageEvent(input: unknown, options: MessageParsingOptions
       if (node.tag === 'at') {
         const id = stringField(node.user_id);
         const mention = message.mentions?.find(item => item.key === id || item.id?.open_id === id);
-        if (!observation && options.botOpenId && (id === options.botOpenId || mention?.id?.open_id === options.botOpenId)) return '';
+        if (options.botOpenId && (id === options.botOpenId || mention?.id?.open_id === options.botOpenId)) return '';
         return `@${mention?.name || stringField(node.user_name) || id}`;
       }
       if (node.tag === 'img' && typeof node.image_key === 'string' && node.image_key.trim()) {
         attachments.push({ type: 'image', key: node.image_key });
-        return observation ? '[图片]' : '';
       }
       if (node.tag === 'file' && typeof node.file_key === 'string' && node.file_key.trim()) {
         attachments.push({ type: 'file', key: node.file_key, name: stringField(node.file_name) || 'attachment' });
-        return observation ? `[附件：${safeFilename(stringField(node.file_name) || 'attachment')}]` : '';
       }
       return '';
     }).join(''));
-    if (isGroup && mentioned && !hasContent && !attachments.length) return { message: { ...base, mentionOnly: true } };
-    base.text = replaceMentionKeys([stringField(post.title), ...lines].filter(Boolean).join('\n'), message.mentions, observation ? undefined : options.botOpenId).trim();
-    if (!base.text && attachments.length && !observation) base.text = '请查看附件';
+    if (isGroup && !hasContent && !attachments.length) return { message: { ...base, mentionOnly: true } };
+    base.text = replaceMentionKeys([stringField(post.title), ...lines].filter(Boolean).join('\n'), message.mentions, options.botOpenId).trim();
+    if (!base.text && attachments.length) base.text = '请查看附件';
     if (!base.text) return;
-    return { message: base, ...(observation ? { observation: true } : { attachments: attachments.slice(0, MAX_POST_ATTACHMENTS) }) };
+    return { message: base, attachments: attachments.slice(0, MAX_POST_ATTACHMENTS) };
   }
   if (message.message_type === 'image' && typeof content.image_key === 'string' && content.image_key.trim()) {
     base.text = '请查看这张图片';
@@ -209,6 +200,13 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 function stringField(value: unknown): string { return typeof value === 'string' ? value : ''; }
+
+function normalizeGroupInfo(chatId: string, fields?: { name?: string; avatar?: string }): GroupInfo {
+  const name = stringField(fields?.name).trim().slice(0, 100);
+  // An update event can carry an avatar key instead of the URL provided by chat.get/list.
+  const avatar = stringField(fields?.avatar);
+  return { chatId, ...(name && { name }), ...(avatar.startsWith('https://') && { avatar }) };
+}
 
 function normalizePost(content: Record<string, unknown>): Record<string, unknown> | undefined {
   if (Array.isArray(content.content)) return content;
@@ -400,9 +398,25 @@ export class FeishuClient implements FeishuTransport {
     if (this.retryStop.signal.aborted) this.retryStop = new AbortController();
     this.active = true;
     this.setStatus('connecting', '正在建立飞书长连接');
-    if (this.options.allowGroup || this.options.onGroupMessage || this.options.onBotIdentity) await this.resolveBotIdentity();
+    if (this.options.allowGroup) await this.resolveBotIdentity();
     if (!this.active) return;
+    const groupEvent = (kind: GroupEvent['kind'], event: {
+      app_id?: string; chat_id?: string; event_id?: string; create_time?: string; name?: string;
+      after_change?: { name?: string; avatar?: string };
+    }) => {
+      const notify = this.options.onGroupEvent;
+      const chatId = event.chat_id;
+      if (!notify || !chatId || !/^oc_[\w-]+$/.test(chatId) || (event.app_id && event.app_id !== this.options.appId)) return;
+      const at = Number(event.create_time);
+      const info = normalizeGroupInfo(chatId, kind === 'updated' ? event.after_change : event);
+      this.dispatch(async () => notify({ ...info, kind, ...(event.event_id && { eventId: event.event_id }),
+        ...(Number.isSafeInteger(at) && at > 0 && { at }) }));
+    };
     const dispatcher = new Lark.EventDispatcher({ logger: this.logger, loggerLevel: Lark.LoggerLevel.warn }).register({
+      'im.chat.member.bot.added_v1': event => groupEvent('added', event),
+      'im.chat.member.bot.deleted_v1': event => groupEvent('removed', event),
+      'im.chat.disbanded_v1': event => groupEvent('disbanded', event),
+      'im.chat.updated_v1': event => groupEvent('updated', event),
       'im.message.receive_v1': event => {
         if (event.message?.chat_type === 'group') {
           this.dispatch(() => this.receiveGroup(event));
@@ -440,10 +454,95 @@ export class FeishuClient implements FeishuTransport {
     this.options.onStatus('stopped', '飞书连接已停止');
   }
 
-  async sendText(chatId: string, text: string): Promise<string> {
+  async checkPermissions(): Promise<PermissionInput & { note?: string }> {
+    const params = { lang: 'zh_cn' } as const;
+    const result: PermissionInput & { note?: string } = {};
+    const notes: string[] = [];
+    try {
+      const response = await this.api.application.v6.application.get({ path: { app_id: 'me' }, params });
+      if (response.code !== 0) throw response;
+      const app = response.data?.app;
+      if (!app || app.app_id !== this.options.appId) return { note: '未能确认当前飞书应用，请重新检测。' };
+      if (!app.online_version_id) return {
+        note: app.unaudit_version_id ? '应用正在审核，发布后请重新检测。' : '尚未获取到线上版本，请确认应用已发布后重新检测。',
+      };
+      if (app.unaudit_version_id) notes.push('新版本正在审核，以下为当前线上配置。');
+
+      // Never forward raw application metadata. It may contain credentials and personal information.
+      const callback = app.callback_info ?? app.callback;
+      result.callbacks = permissionCodes(callback?.subscribed_callbacks);
+      if (callback?.callback_type === 'websocket' || callback?.callback_type === 'webhook') result.callbackMode = callback.callback_type;
+      if (!app.unaudit_version_id) result.scopes = permissionScopes(app.scopes);
+      const version = await this.api.application.v6.applicationAppVersion.get({
+        path: { app_id: app.app_id, version_id: app.online_version_id }, params,
+      });
+      if (version.code !== 0) throw version;
+      const online = version.data?.app_version;
+      if (online?.app_id === app.app_id && online.version_id === app.online_version_id) {
+        result.scopes = permissionScopes(online.scopes) ?? result.scopes;
+        // events contains localized labels. Only event_infos carries stable identifiers.
+        if (Array.isArray(online.event_infos)) result.events = permissionCodes(online.event_infos.map(event => event?.event_type));
+      }
+      if (!result.scopes || !result.events || !result.callbacks || !result.callbackMode) {
+        notes.push('飞书未返回完整配置，部分项目暂时无法确认。');
+      }
+    } catch (error) {
+      notes.push(scopeDenied(error)
+        ? '缺少自查权限，请为应用身份开通 application:application:self_manage，发布后重新检测。'
+        : '暂时无法读取飞书配置，请检查网络或稍后重新检测。');
+    }
+    if (notes.length) result.note = notes.join('');
+    return result;
+  }
+
+  async userInfo(actorId: string) {
+    const result = await this.businessRequest(this.api.contact.v3.user.get({ path: { user_id: actorId }, params: { user_id_type: 'open_id' } }));
+    this.checkResult(result, '读取飞书用户');
+    const user = result.data?.user;
+    return { name: user?.name, avatar: user?.avatar?.avatar_72 };
+  }
+
+  async groupInfo(chatId: string) {
+    const result = await this.businessRequest(this.api.im.v1.chat.get({ path: { chat_id: chatId } }));
+    this.checkResult(result, '读取群名称');
+    return { name: result.data?.name, avatar: result.data?.avatar };
+  }
+
+  async listGroups(): Promise<GroupInfo[]> {
+    const groups = new Map<string, GroupInfo>();
+    const seen = new Set<string>();
+    let token: string | undefined;
+    // Only a complete snapshot can be used to reconcile missing chats.
+    while (true) {
+      if (this.closed) throw new Error('飞书连接已关闭');
+      const result = await this.businessRequest(this.api.im.v1.chat.list({ params: { page_size: 100, ...(token && { page_token: token }) } }));
+      this.checkResult(result, '读取群列表');
+      const data = result.data;
+      if (result.code !== 0 || typeof data?.has_more !== 'boolean' || !Array.isArray(data.items)) {
+        throw new Error('飞书返回的群列表不完整');
+      }
+      for (const item of data.items) {
+        if (!item?.chat_id || !/^oc_[\w-]+$/.test(item.chat_id)) throw new Error('飞书返回的群 ID 无效');
+        if (item.chat_mode === 'p2p') continue;
+        const dissolved = item.chat_status === 'dissolved' || item.chat_status === 'dissolved_save';
+        groups.set(item.chat_id, dissolved ? { chatId: item.chat_id, dissolved } : normalizeGroupInfo(item.chat_id, item));
+      }
+      if (!data.has_more) return [...groups.values()];
+      token = data.page_token;
+      if (typeof token !== 'string' || !token.trim() || seen.has(token)) throw new Error('飞书返回的群列表分页标记无效');
+      seen.add(token);
+    }
+  }
+
+  async sendPost(chatId: string, text: string, options?: FeishuSendOptions) {
+    const content = JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text }]] } });
+    return (await this.createMessage(chatId, 'post', content, '发送富文本', options)).message_id;
+  }
+
+  async sendText(chatId: string, text: string, options?: FeishuSendOptions): Promise<string> {
     let messageId = '';
-    for (const part of splitText(text || '（无文本内容）')) {
-      const result = await this.createMessage(chatId, 'text', JSON.stringify({ text: part }), '发送消息');
+    for (const part of splitText(text || '（无文本内容）', 100_000)) {
+      const result = await this.createMessage(chatId, 'text', JSON.stringify({ text: part }), '发送消息', options);
       messageId = result.message_id;
     }
     return messageId;
@@ -460,35 +559,38 @@ export class FeishuClient implements FeishuTransport {
     return result.message_id;
   }
 
-  async sendImage(chatId: string, imagePath: string): Promise<string> {
+  async sendImage(chatId: string, imagePath: string, options?: FeishuSendOptions): Promise<string> {
     const info = await stat(imagePath);
     if (!info.isFile() || info.size <= 0) throw new Error('图片文件为空或不可用');
     if (info.size > MAX_OUTBOUND_IMAGE_BYTES) throw new Error('图片超过飞书 10 MB 上限');
-    const uploaded = await this.api.im.v1.image.create({
+    assertMaySend(options);
+    const uploaded = await this.businessRequest(this.api.im.v1.image.create({
       data: { image_type: 'message', image: await readFile(imagePath) },
-    });
+    }));
     const imageKey = uploaded?.image_key;
     if (!imageKey) throw new Error('飞书上传图片未返回 image_key');
-    const result = await this.createMessage(chatId, 'image', JSON.stringify({ image_key: imageKey }), '发送图片');
+    const result = await this.createMessage(chatId, 'image', JSON.stringify({ image_key: imageKey }), '发送图片', options);
     return result.message_id;
   }
 
-  async sendFile(chatId: string, filePath: string): Promise<string> {
+  async sendFile(chatId: string, filePath: string, options?: FeishuSendOptions): Promise<string> {
     const info = await stat(filePath);
     if (!info.isFile() || info.size <= 0) throw new Error('文件为空或不可用');
     if (info.size > MAX_OUTBOUND_FILE_BYTES) throw new Error('文件超过飞书 30 MB 上限');
-    const uploaded = await this.api.im.v1.file.create({
+    assertMaySend(options);
+    const uploaded = await this.businessRequest(this.api.im.v1.file.create({
       data: { file_type: 'stream', file_name: path.basename(filePath), file: await readFile(filePath) },
-    });
+    }));
     const fileKey = uploaded?.file_key;
     if (!fileKey) throw new Error('飞书上传文件未返回 file_key');
-    const result = await this.createMessage(chatId, 'file', JSON.stringify({ file_key: fileKey }), '发送文件');
+    const result = await this.createMessage(chatId, 'file', JSON.stringify({ file_key: fileKey }), '发送文件', options);
     return result.message_id;
   }
 
   async updateCard(messageId: string, card: MessageCard, options?: FeishuSendOptions): Promise<void> {
     const chatId = this.cardChats.get(messageId);
     if (!chatId && card.buttons?.length) throw new Error('Unknown card destination; cannot sign interactive actions');
+    if (Buffer.byteLength(JSON.stringify({content: JSON.stringify(renderCard(card, chatId ?? '', this.options.appSecret))})) > 29000) throw new Error('卡片超出飞书大小限制');
     await this.retryTransient(() => this.api.im.v1.message.patch({
       path: { message_id: messageId },
       data: { content: JSON.stringify(renderCard(card, chatId ?? '', this.options.appSecret)) },
@@ -496,24 +598,31 @@ export class FeishuClient implements FeishuTransport {
   }
 
   async recallCard(messageId: string): Promise<void> {
-    const result = await this.api.im.v1.message.delete({ path: { message_id: messageId } });
+    const result = await this.businessRequest(this.api.im.v1.message.delete({ path: { message_id: messageId } }));
     this.checkResult(result, '撤回卡片');
     this.cardChats.delete(messageId);
   }
 
   async markCompleted(messageId: string): Promise<void> {
-    const result = await this.api.im.v1.messageReaction.create({
+    const result = await this.businessRequest(this.api.im.v1.messageReaction.create({
       path: { message_id: messageId }, data: { reaction_type: { emoji_type: 'DONE' } },
-    });
+    }));
     this.checkResult(result, '添加完成表情');
+  }
+
+  async markFailed(messageId: string) {
+    const result = await this.businessRequest(this.api.im.v1.messageReaction.create({
+      path: { message_id: messageId }, data: { reaction_type: { emoji_type: 'FROWN' } },
+    }));
+    this.checkResult(result, '添加失败表情');
   }
 
   async startTyping(messageId: string): Promise<() => Promise<void>> {
     let reactionId: string | undefined;
     try {
-      const result = await this.api.im.v1.messageReaction.create({
+      const result = await this.businessRequest(this.api.im.v1.messageReaction.create({
         path: { message_id: messageId }, data: { reaction_type: { emoji_type: 'Typing' } },
-      });
+      }));
       this.checkResult(result, '添加处理表情');
       reactionId = result.data?.reaction_id;
     } catch (error) { this.options.log('warn', `处理表情不可用：${this.errorText(error)}`); }
@@ -553,18 +662,19 @@ export class FeishuClient implements FeishuTransport {
     if (attachments.length && authorized) {
       try {
         for (const item of attachments) {
-          const file = await this.download(message.id, item);
+          const file = await this.download(message.id, item, message.chatType === 'group');
           if (item.type === 'image') (message.images ??= []).push(file);
           else (message.files ??= []).push(file);
         }
       } catch (error) {
         this.options.log('warn', `附件下载失败：${this.errorText(error)}`);
-        await this.sendText(message.chatId, `附件未能接收：${this.errorText(error)}。请重新发送，单个附件上限为 20 MB。`);
+        await this.sendText(message.chatId, `附件未能接收：${this.errorText(error)}。请重新发送，单个附件上限为 20 MB。`, { replyTo: message.chatType === 'group' ? message.id : undefined });
         return;
       }
     }
     if (authorized && message.replyTo && this.active) {
-      message.quotedText = await this.readQuotedMessage(message.replyTo, message.chatId);
+      message.quotedText = await this.readQuotedMessage(message.replyTo, message.chatId, message);
+      if (!message.quotedText && message.chatType === 'group') message.quoteUnavailable = true;
     }
     if (this.active) await this.options.onMessage(message);
   }
@@ -576,16 +686,13 @@ export class FeishuClient implements FeishuTransport {
     this.identityAttemptAt = Date.now();
     this.identityPending = (async () => {
       try {
-        const response = await this.api.request<{ code?: number; msg?: string; bot?: { open_id?: string; app_name?: string } }>({
+        const response = await this.businessRequest(this.api.request<{ code?: number; msg?: string; bot?: { open_id?: string; app_name?: string } }>({
           url: '/open-apis/bot/v3/info', method: 'GET',
-        });
+        }));
         this.checkResult(response, '识别机器人');
         if (!response.bot?.open_id?.startsWith('ou_')) throw new Error('飞书未返回机器人 open_id');
         this.botOpenId = response.bot.open_id;
-        if (this.active) {
-          try { this.options.onBotIdentity?.({ openId: this.botOpenId, name: stringField(response.bot.app_name).trim() }); }
-          catch (error) { this.options.log('warn', `机器人身份信息同步失败：${this.errorText(error)}`); }
-        }
+
       } catch (error) {
         this.options.log('warn', `机器人身份暂未确认，群聊暂不响应，私聊不受影响：${this.errorText(error)}`);
       }
@@ -595,29 +702,21 @@ export class FeishuClient implements FeishuTransport {
 
   private async receiveGroup(input: unknown): Promise<void> {
     const event = input as Partial<Lark.RawMessageEvent>;
-    if (!event.message || event.sender?.sender_type !== 'user' || (!this.options.allowGroup && !this.options.onGroupMessage)) return;
+    if (!event.message?.mentions?.length || event.sender?.sender_type !== 'user' || !this.options.allowGroup) return;
     await this.resolveBotIdentity();
     if (!this.active) return;
-    const observedGroup = this.options.allowGroup?.(event.message.chat_id) ?? false;
-    const normalized = parseMessageEvent(event, { botOpenId: this.botOpenId, observeGroup: observedGroup });
-    if (!normalized) return;
-    if (normalized.observation) {
-      const message = normalized.message;
-      if (observedGroup && this.options.allowAttachments?.(message.actorId, message.chatId, 'group')) {
-        await this.options.onGroupMessage?.(message);
-      }
-      return;
-    }
-    await this.receive(normalized);
+    const normalized = parseMessageEvent(event, { botOpenId: this.botOpenId });
+    if (normalized) await this.receive(normalized);
   }
 
-  private async readQuotedMessage(messageId: string, chatId: string): Promise<string | undefined> {
+  private async readQuotedMessage(messageId: string, chatId: string, message: InboundMessage): Promise<string | undefined> {
     try {
-      const response = await this.api.im.v1.message.get({ path: { message_id: messageId } });
+      const response = await this.businessRequest(this.api.im.v1.message.get({ path: { message_id: messageId } }));
       this.checkResult(response, '读取引用消息');
       // Fail closed: knowing an ID is not permission to import another conversation.
       const item = response.data?.items?.find(item => item.message_id === messageId && item.chat_id === chatId);
       if (!item?.body?.content || !item.msg_type || item.deleted) return;
+      message.quotedBot = item.sender?.sender_type === 'app' && (!item.sender.id || item.sender.id === this.options.appId || item.sender.id === this.botOpenId);
       return quotedMessageText(item.msg_type, item.body.content);
     } catch (error) {
       this.options.log('warn', `引用消息暂时不可读取：${this.errorText(error)}`);
@@ -625,10 +724,62 @@ export class FeishuClient implements FeishuTransport {
     }
   }
 
-  private async download(messageId: string, attachment: Attachment): Promise<string> {
-    const resource = await this.api.im.v1.messageResource.get({
-      params: { type: attachment.type }, path: { message_id: messageId, file_key: attachment.key },
+  async groupContext(message: InboundMessage): Promise<string> {
+    const { chatId, feishuThreadId: topic, replyTo } = message;
+    const allowed = () => this.active && message.chatType === 'group' && !message.localOnly
+      && this.options.allowGroup?.(chatId) && this.options.allowAttachments?.(message.actorId, chatId, 'group');
+    const before = message.at ? Date.parse(message.at) : Date.now();
+    const since = before - 10 * 60_000;
+    if (!allowed() || !Number.isFinite(before) || (message.inThread && !topic)) throw new Error('当前消息无法读取群聊背景。');
+    // The thread API does not support time bounds. Filter both responses by event time below.
+    const response = await this.businessRequest(this.api.im.v1.message.list({ params: {
+      container_id_type: topic ? 'thread' : 'chat', container_id: topic || chatId,
+      ...(!topic && { start_time: String(Math.floor(since / 1000)), end_time: String(Math.ceil(before / 1000)) }),
+      sort_type: 'ByCreateTimeDesc', page_size: 20, with_sender_name: true,
+    } })).catch(() => undefined);
+    const items = response?.data?.items;
+    if (!allowed() || response?.code !== 0 || !Array.isArray(items)) throw new Error('暂时无法获取群聊背景，请直接引用相关消息。');
+
+    // The container comes from the original event, never a tool argument. Reject conflicting metadata.
+    const recent = items.filter(item => item.message_id && item.message_id !== message.id && !item.deleted
+      && (!item.chat_id || item.chat_id === chatId) && (!topic || !item.thread_id || item.thread_id === topic)
+      && Number(item.create_time) >= since && Number(item.create_time) < before);
+    const parent = replyTo && recent.find(item => item.message_id === replyTo);
+    const root = parent && (parent.root_id || parent.parent_id || replyTo);
+    const seen = new Set([message.id, replyTo]);
+    const candidates = recent.flatMap(item => {
+      if (seen.has(item.message_id) || !item.body?.content || (item.msg_type !== 'text' && item.msg_type !== 'post')) return [];
+      const text = quotedMessageText(item.msg_type, item.body.content);
+      if (!text) return [];
+      seen.add(item.message_id);
+      const related = !!replyTo && (item.parent_id === replyTo || item.root_id === replyTo
+        || !!root && (item.root_id === root || item.message_id === root || item.parent_id === root));
+      const sender = item.sender?.sender_name?.trim().slice(0, 80) || (item.sender?.sender_type === 'app' ? '机器人' : '群成员');
+      return [{ related, time: Number(item.create_time), sender, text }];
     });
+    const related = candidates.filter(row => row.related);
+    const selected = (related.length ? related : candidates).sort((a, b) => b.time - a.time).slice(0, 20);
+    const lines: string[] = [];
+    let remaining = 5000 - 2; // Account for array brackets and JSON escaping.
+    for (const { time, sender, text } of selected) {
+      const entry = { time: new Date(time).toISOString(), sender, text };
+      let line = JSON.stringify(entry);
+      while (line.length > remaining && entry.text) {
+        entry.text = entry.text.slice(0, Math.min(remaining, Math.floor(entry.text.length * 0.9)));
+        line = JSON.stringify(entry);
+      }
+      if (!entry.text) break;
+      lines.unshift(line);
+      remaining -= line.length + 1;
+      if (remaining < 1) break;
+    }
+    return lines.length ? '[' + lines.join(',') + ']' : '';
+  }
+
+  private async download(messageId: string, attachment: Attachment, group: boolean): Promise<string> {
+    const resource = await this.businessRequest(this.api.im.v1.messageResource.get({
+      params: { type: attachment.type }, path: { message_id: messageId, file_key: attachment.key },
+    }));
     const length = Number(resource.headers?.['content-length']);
     if (Number.isFinite(length) && length > MAX_ATTACHMENT_BYTES) {
       resource.getReadableStream().destroy();
@@ -638,7 +789,7 @@ export class FeishuClient implements FeishuTransport {
     const extension = ({ 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' } as Record<string, string>)[mediaType!] ?? '.png';
     const name = attachment.type === 'image' ? `image${extension}` : safeFilename(attachment.name ?? 'attachment');
     const prefix = createHash('sha256').update(`${messageId}\n${attachment.key}`).digest('hex').slice(0, 20);
-    const directory = path.resolve(this.options.attachmentDir);
+    const directory = path.resolve(this.options.attachmentDir, group ? createHash('sha256').update(messageId).digest('hex').slice(0, 20) : '.');
     await mkdir(directory, { recursive: true });
     const target = path.join(directory, `${prefix}-${name}`);
     const temporary = path.join(directory, `${prefix}-${randomUUID()}.part`);
@@ -653,6 +804,19 @@ export class FeishuClient implements FeishuTransport {
       await rename(temporary, target);
       return target;
     } catch (error) { await rm(temporary, { force: true }); throw error; }
+  }
+
+  // SDK calls can resolve with a Feishu error or reject with an HTTP error.
+  // Observe both before optional features handle failures, never the check itself.
+  private async businessRequest<T>(request: Promise<T>): Promise<T> {
+    let result: T;
+    try { result = await request; }
+    catch (error) {
+      if (scopeDenied(error)) this.options.onPermissionError?.();
+      throw error;
+    }
+    if (scopeDenied(result)) this.options.onPermissionError?.();
+    return result;
   }
 
   private checkResult(result: { code?: number; msg?: string } | undefined, operation: string): void {
@@ -678,7 +842,11 @@ export class FeishuClient implements FeishuTransport {
     // Feishu deduplicates create requests with the same UUID for one hour. Keep
     // one UUID per logical message (including each text chunk), never per retry.
     const uuid = randomUUID();
-    const result = await this.retryTransient(() => this.api.im.v1.message.create({
+    const target = options?.replyTo;
+    if (Buffer.byteLength(JSON.stringify({ content })) > (type === 'text' ? 145000 : 29000)) throw new Error('消息超出飞书大小限制');
+    const result = await this.retryTransient(() => target ? this.api.im.v1.message.reply({
+      path: { message_id: target }, data: { msg_type: type, content, uuid, ...(options?.replyInThread ? { reply_in_thread: true } : {}) }
+    }) : this.api.im.v1.message.create({
       params: { receive_id_type: recipientType(chatId) },
       data: { receive_id: chatId, msg_type: type, content, uuid },
     }), operation, options);
@@ -692,7 +860,7 @@ export class FeishuClient implements FeishuTransport {
     for (let attempt = 0; ; attempt++) {
       assertMaySend(publication);
       try {
-        const result = await (publication ? outboundContext.run(publication, request) : request());
+        const result = await this.businessRequest(publication ? outboundContext.run(publication, request) : request());
         this.checkResult(result, operation);
         return result;
       }
@@ -723,4 +891,20 @@ function isTransientFailure(error: unknown): boolean {
     'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN',
     'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH',
   ].includes(details.code);
+}
+
+function permissionCodes(values?: Array<string | undefined>): string[] | undefined {
+  return Array.isArray(values) && values.every((v): v is string => typeof v === 'string' && !!v.trim()) ? values : undefined;
+}
+
+function permissionScopes(scopes: PermissionInput['scopes']): PermissionInput['scopes'] {
+  if (!Array.isArray(scopes) || !permissionCodes(scopes.map(item => item?.scope))) return;
+  return scopes.map(({ scope, token_types }) => ({ scope, token_types: permissionCodes(token_types) }));
+}
+
+function scopeDenied(error: unknown): boolean {
+  const details = record(error);
+  const response = record(record(details?.response)?.data) ?? details;
+  const violations = record(response?.error)?.permission_violations;
+  return response?.code === 99991672 || response?.code === 99991676 || (Array.isArray(violations) && violations.length > 0);
 }

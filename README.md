@@ -2,14 +2,14 @@
   <img src="desktop/assets/icon.png" alt="Feishu Codex" width="88" height="88" />
   <h1>Feishu Codex</h1>
   <p><strong>电脑上开始，飞书里继续。</strong></p>
-  <p>在 Windows Codex 桌面与手机飞书之间，接着处理同一个会话。</p>
+  <p>在飞书里继续电脑上的 Codex 会话，查看进度，接收结果。</p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563eb.svg" alt="MIT License" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows_x64-0078d4.svg" alt="Windows x64" />
     <a href="https://github.com/xinyu68/feishu-codex/actions/workflows/ci.yml"><img src="https://github.com/xinyu68/feishu-codex/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   </p>
   <p>
-    <a href="https://github.com/xinyu68/feishu-codex/releases/latest">下载 Windows 安装包</a> ·
+    <a href="https://github.com/xinyu68/feishu-codex/releases/latest">下载 Windows 版</a> ·
     <a href="docs/getting-started.md">配置指南</a> ·
     <a href="docs/usage.md">使用帮助</a> ·
     <a href="docs/development.md">源码构建</a> ·
@@ -19,78 +19,81 @@
 
 ---
 
-你在电脑上让 Codex 开发功能，离开电脑后，可以在飞书查看结果、补充要求、继续同一个任务。项目、会话历史和本机工作目录保持连续，无需把背景重新讲一遍。
+在电脑上让 Codex 排查一个问题，出门后用飞书私聊机器人，发 `/recent` 选中刚才的会话，就能接着问“定位到原因了吗？”任务仍在你的 Windows 电脑上运行，长回复会自动分段，超长内容会附上 Markdown 全文。
 
-Feishu Codex 是一个本地 Windows 应用，围绕 **桌面与手机接续工作** 设计：打开应用、连接自己的飞书机器人，再从应用打开 Codex，即可开始。
+> Continue your local Codex conversations from Feishu. Review progress on your phone and pick up the same thread on Windows.
 
-> Continue the same Codex conversation between your Windows desktop and Feishu. Local-first, with a focused workspace, progress cards, and completion notifications.
+以下说明和截图使用演示数据，对应 `main` 分支，已发布的 Windows 安装包请参阅 [v1.0.12 使用说明](https://github.com/xinyu68/feishu-codex/tree/v1.0.12#readme)。
 
-## 界面预览
-
-![Feishu Codex 工作台](docs/images/workbench.png)
+![运行记录，按群聊、发起人或任务内容查找，并查看耗时和结果](docs/images/records.png)
 
 <details>
-<summary>查看机器人管理</summary>
+<summary>查看群聊管理和机器人配置检查</summary>
 
-![机器人管理](docs/images/robots.png)
+在「访问管理」按群名确认要启用的群，点开群聊可以查看或重置该群的 Codex 会话。
+
+![群聊访问管理](docs/images/groups.png)
+
+在「应用设置」检查机器人配置，查看缺失的权限、事件和回调，按需复制权限配置。
+
+![机器人配置检查](docs/images/permissions.png)
 
 </details>
 
-以上界面使用演示数据。
+## 在飞书里工作
 
-## 你可以做什么
-
-| 能力 | 使用场景 |
+| 你想做什么 | 怎么操作 |
 | --- | --- |
-| **同一会话，双端接续** | 桌面开始任务，在飞书继续提问、补充要求或停止当前任务 |
-| **项目与历史会话选择** | 用 `/project`、`/session` 找到本机项目和任务，随时切换 |
-| **清楚的运行状态** | 在工作台查看历史和最近进度；飞书处理进度默认开启 |
-| **完成后通知手机** | 默认通知耗时超过 1 分钟的桌面任务，也可说“做完飞书通知我”单独指定 |
-| **指定成品发送** | 按需将图片、报告等成品发到飞书 |
-| **沿用本机 Codex** | 使用已有登录、模型配置、项目和 Skills；内置 Skill 与 MCP 自动配置 |
-| **Windows 桌面体验** | 托盘、可选开机启动、文件夹选择、自动保存偏好和卸载清理选项 |
-| **群聊角色协作** | 手动 @产品、开发、测试等角色，独立会话；可安排完成后交给另一角色继续 |
-| **Codex 与 Hermes 协作** | 为机器人选择本机执行端；咨询另一角色后继续当前任务，提问与答复在群里可见 |
-| **连续咨询** | 同一组群会话保留独立的咨询历史；连续追问可接着上次答案，不混入双方完整聊天记录 |
-| **应用内更新** | 在设置中检查、下载安装新版本，安装前检查正在运行的任务 |
+| 继续桌面任务 | 在私聊里发 `/recent` 找最近的会话，或用 `/project` 和 `/session` 按项目选择。两端共用会话的模型和推理强度 |
+| 在手机上收结果 | 可以告诉 Codex「做完飞书通知我」，也能指定发送报告或图片。用 `/result` 找回上次的完整回复 |
+| 在群里讨论问题 | 启用可信群后，引用一条消息并 @机器人。回复会关联原问题，每个群使用独立会话，不同群可以并行处理 |
+| 回看谁发起了任务 | 在「运行记录」按群名、发起人或摘要搜索，查看请求、结果及耗时。已结束的任务记录保留 30 天 |
+| 调整回复方式 | 在「对话与通知」分别设置[通用、私聊和群聊指令](docs/usage.md#对话指令)，从下一条飞书提问起生效 |
 
 ## 开始使用
 
-1. 在 Windows x64 上安装并登录官方 Codex，确认它能独立使用。
-2. 在 [Releases](https://github.com/xinyu68/feishu-codex/releases/latest) 下载最新的 `Feishu-Codex-版本号-Setup.exe`，双击安装。
-3. 在 [飞书开放平台](https://open.feishu.cn/app) 创建自建应用，启用机器人与长连接事件。完整步骤见 [配置指南](docs/getting-started.md)。
-4. 在应用“机器人 → 连接设置”填入 App ID 和 App Secret，验证成功后自动连接。
-5. 私聊机器人，再在“访问权限”中允许自己的账号。通过 `/project` 和 `/session` 选择要继续的工作。
+1. 在 Windows x64 上安装并登录官方 Codex，确认能独立使用。在 [Releases](https://github.com/xinyu68/feishu-codex/releases/latest) 下载并安装 Feishu Codex。
+2. 按[配置指南](docs/getting-started.md)在飞书开放平台创建自建应用，启用机器人和长连接。仅需私聊时，可复制「基础私聊」权限配置。事件和卡片回调需单独设置。
+3. 在 Feishu Codex 填入 App ID 和 App Secret。连接后到「应用设置 → 飞书连接 → 机器人配置检查」查看检测结果。修改飞书应用配置并发布新版本后，点击「重新检测」。
+4. 在飞书里私聊机器人，发一条消息。回到「访问管理 → 私聊账号」点开自己的账号，点击「允许私聊」。首次授权无需查找账号 ID。
+5. 从 Feishu Codex 打开 Codex，在飞书私聊发送 `/recent` 选择会话，或发 `/new` 后直接提问。
 
-应用默认在启动时一起打开 Codex，也可以关闭自动打开，只通过飞书使用。使用原来的 Codex 图标独立启动时，飞书写入会暂停；在工作台点击“连接飞书”，确认重启后即可恢复双端接续。
+**看到“Codex 已打开，但尚未连接飞书”时**，先等桌面任务完成，再点「连接飞书 → 重启并连接」。这会关闭并重新打开独立启动的 Codex，已保存的会话会保留。
 
 ## 常用命令
+
+在管理页右上角点「飞书命令」即可查阅和复制。飞书私聊发送 `/help`，群里发送 `@机器人 /help`。详见[命令说明和用法](docs/usage.md#飞书操作)。
 
 | 命令 | 用途 |
 | --- | --- |
 | `/project` | 选择本机项目 |
 | `/session` | 选择当前项目的历史会话 |
 | `/new` | 新建会话 |
-| `/stop` | 停止当前选中的任务 |
+| `/stop` | 私聊停止当前会话的任务，群聊停止自己的任务或取消排队 |
 | `/model`、`/effort` | 设置模型与推理强度 |
 | `/status` | 查看当前项目、会话与运行状态 |
 | `/usage` | 查看账号套餐余量（需要对应账号能力） |
-| `/help` | 查看帮助 |
+| `/help`、`/more` | 查看帮助、打开私聊更多设置 |
+| `/recent`、`/tasks` | 最近会话、运行中的任务 |
+| `/result` | 再次获取最近一次完整结果 |
+| `/enable`、`/disable` | 管理员启用或停用当前群 |
 
-普通工作要求直接发消息即可。切换会话不会自动停止旧任务；收到通知也不会自动切换飞书会话，点击卡片上的“切换到此会话”后才切换。
+普通工作要求直接发消息即可。切换会话不会自动停止旧任务。收到通知也不会自动切换飞书会话，点击卡片上的“切换到此会话”后才切换。
 
-群聊中先 @目标机器人，再发送要求或命令。没有 @的普通发言不会触发回复；你可以安排机器人完成后交给另一角色继续。多机器人配置、群聊授权与交接规则见 [群聊协作指南](docs/group-collaboration.md)。
+### 在群聊中使用
 
-也可以同时 @多个机器人使用 `/new`、`/status`、`/stop` 或 `/session`，各自处理自己的会话。选择历史会话时，每张卡片仅切换对应机器人。
+把机器人拉进群后，新群默认关闭。在「访问管理 → 群聊」里按群名启用，或由机器人管理员在群里 @机器人 发送 `/enable`。群成员可用 `/help`、`/tasks`、`/status`、`/stop` 和 `/result`，发命令时也需要 @机器人。
 
-需要 Hermes 时，添加机器人时选择 Hermes，并先安装 Hermes、配置好模型。创建后 AI 类型不可更换，如需更换请删除后重新添加。应用自动管理 Hermes 对话服务，无需保持 Hermes 桌面窗口打开。桥接自动配置所需 Skill 与群聊协作 MCP；Hermes 的模型在 Hermes 中设置。飞书连接成功只代表机器人在线，处理消息还需要本机执行端可用。桌面与手机接续同一 Codex 会话的能力继续保留。
+第一次实际提问会创建 `[群聊] 群名` 会话。各群共用群聊默认工作目录，文件可能相互影响。机器人只在被 @ 时处理请求，需要补充信息时可[按需读取本群近期文字](docs/usage.md#会话与访问权限)。
+
+> **只启用完全可信的群。** 启用后，当前和未来的群成员都能提问。默认群聊指令要求 Codex 仅为普通成员查询和分析。这个限制依靠模型遵守提示词，Codex 仍有完整的本机操作权限。
 
 ## 使用前了解
 
-- **运行权限**：Codex 以当前 Windows 用户身份执行任务，默认完整本机权限、不启用 Codex 沙箱、不等待执行审批。只授权可信的飞书账号，详见 [安全说明](SECURITY.md)。
-- **在线条件**：电脑需要保持开机，应用与飞书连接需要运行；睡眠或断网期间不能保证即时处理与通知。
+- **运行权限**：Codex 以当前 Windows 用户身份执行任务，默认完整本机权限、不启用 Codex 沙箱、不等待执行审批。只授权可信的账号和群，详见 [安全说明](SECURITY.md)。
+- **在线条件**：电脑需要保持开机，应用与飞书连接需要运行。睡眠或断网期间不能保证即时处理与通知。
 - **兼容范围**：目前支持 Windows x64，已在 Microsoft Store 版 Codex 上验证。桌面接续依赖 Codex 的外部 app-server 连接及 Windows 包上下文启动能力，官方客户端升级后需要复测。
-- **数据归属**：配置保存在本机。卸载可选清除应用数据；Codex 账号、历史和项目文件保留。原 Codex 独立入口仍可使用。
+- **数据归属**：配置保存在本机。卸载可选清除应用数据。Codex 账号、历史和项目文件保留。原 Codex 独立入口仍可使用。
 
 Feishu Codex 是独立开源项目，与 OpenAI、飞书及其所属公司无隶属或官方合作关系。
 
@@ -124,4 +127,4 @@ npm run package:win
 
 ## 许可证与致谢
 
-采用 [MIT License](LICENSE) 开源。感谢 [Codex Channel Bridge](https://github.com/lsiten/codex-channel-bridge) 为飞书适配与 Codex 集成提供参考；相关版权声明保留在许可证中，详见 [NOTICE.md](NOTICE.md)。
+采用 [MIT License](LICENSE) 开源。感谢 [Codex Channel Bridge](https://github.com/lsiten/codex-channel-bridge) 为飞书适配与 Codex 集成提供参考。相关版权声明保留在许可证中，详见 [NOTICE.md](NOTICE.md)。

@@ -57,10 +57,12 @@ test('an installation mismatch never targets the other installation processes', 
   }
 });
 
-test('force exit preserves a nested application branch until its own UI exits', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
+for (const target of ['Feishu Codex.exe', 'WindowsApps/OpenAI.Codex_fixture/app/Codex.exe']) {
+test(`force exit preserves a nested independent application branch: ${target}`, { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'feishu-force-ui-')));
-  const install = path.join(directory, 'install'), productRoot = path.join(install, 'resources/product'), appExe = path.join(install, 'Feishu Codex.exe');
+  const install = path.join(directory, 'install'), productRoot = path.join(install, 'resources/product'), appExe = path.join(install, target);
   await fs.mkdir(path.join(productRoot, 'scripts'), { recursive: true });
+  await fs.mkdir(path.dirname(appExe), { recursive: true });
   await fs.copyFile(process.execPath, appExe);
   await fs.copyFile(path.join(root, 'scripts/desktop-force-quit.ps1'), path.join(productRoot, 'scripts/desktop-force-quit.ps1'));
   const appCode = `const{spawn}=require('node:child_process');const w=spawn(${JSON.stringify(process.execPath)},['-e','setInterval(()=>{},1000)'],{windowsHide:true,stdio:'ignore'});console.log(JSON.stringify({appPid:process.pid,workerPid:w.pid}));setInterval(()=>{},1000);`;
@@ -80,5 +82,22 @@ test('force exit preserves a nested application branch until its own UI exits', 
     for (const pid of [host.pid, ids?.appPid, ids?.workerPid].filter(Boolean)) if (live(pid)) { try { process.kill(pid); } catch {} }
     assert.equal(path.dirname(directory), await fs.realpath(os.tmpdir())); assert.ok(path.basename(directory).startsWith('feishu-force-ui-'));
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+}
+
+test('unreadable or invalid ownership cannot be reported as a clean forced exit', async () => {
+  const dataDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'feishu-force-invalid-')));
+  try {
+    await atomicJson(path.join(dataDir, 'desktop/deployment.json'), { productRoot: root });
+    for (const contents of ['{', '{"pid": 123}']) {
+      await fs.writeFile(path.join(dataDir, 'desktop/runtime-identity.json'), contents);
+      await assert.rejects(forceQuitOwnedServices({ root, dataDir, run: () => assert.fail('unexpected cleanup') }),
+        error => error instanceof SyntaxError || /进程归属/.test(error.message));
+    }
+  } finally {
+    assert.equal(path.dirname(dataDir), await fs.realpath(os.tmpdir()));
+    assert.ok(path.basename(dataDir).startsWith('feishu-force-invalid-'));
+    await fs.rm(dataDir, { recursive: true, force: true });
   }
 });

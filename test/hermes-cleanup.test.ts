@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { parse, stringify } from 'yaml';
-import { ensureHermesSkill } from '../src/hermes-skill.js';
 import { managedHermesHomes, recordManagedHermesHome, removeHermesIntegrations } from '../src/hermes-cleanup.js';
 
 const canonical = (v: any): string => Array.isArray(v) ? `[${v.map(canonical).join(',')}]`
@@ -24,7 +23,12 @@ async function fixture(t: TestContext) {
   await fs.mkdir(path.join(productRoot, 'skills/feishu-codex-hermes'), { recursive: true });
   await fs.writeFile(path.join(productRoot, 'skills/feishu-codex-hermes/SKILL.md'), 'Hermes bundled skill');
   await fs.mkdir(home);
-  const skill = await ensureHermesSkill({ hermesHome: home, bundleRoot: productRoot, roleInstructions: '测试角色' });
+  const root = path.join(home,'skills/feishu-codex');
+  const skill = { skillPath:path.join(root,'SKILL.md'), roleReference:'references/roles/'+sha('role')+'.md' };
+  await fs.mkdir(path.join(root,'references/roles'),{recursive:true});
+  await fs.writeFile(skill.skillPath,'legacy');
+  await fs.writeFile(path.join(root, skill.roleReference),'role');
+  await fs.writeFile(path.join(root,'.feishu-codex-managed.json'), JSON.stringify({schema:1, owner:'local.feishu-codex.hermes',sha256:sha('legacy')}));
   const entry: any = { command: 'C:\\runtime\\node.exe', args: [path.join(productRoot, 'build/server/notify-mcp.js')], env: { FEISHU_CODEX_MANAGED_MCP: 'hermes-v1', FEISHU_CODEX_MCP_MODE: 'hermes' } };
   const seal = () => { delete entry.env.FEISHU_CODEX_MANAGED_MCP_SHA256; entry.env.FEISHU_CODEX_MANAGED_MCP_SHA256 = sha(canonical(entry)); };
   seal();

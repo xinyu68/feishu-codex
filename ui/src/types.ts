@@ -1,56 +1,44 @@
-export type Project = { path: string; name: string; threadCount: number; lastActiveAt: string };
-export type Session = { id: string; title: string; cwd: string; updatedAt: string; preview: string };
-export type Message = { id: string; role: 'user' | 'assistant' | 'system'; text: string; at?: string; streaming?: boolean; phase?: string; turnId?: string };
-export type Conversation = {
-  chatId: string; actorId: string; title: string; cwd: string; threadId?: string;
-  botId?: string; botName?: string; rawChatId?: string; chatType?: 'p2p' | 'group'; chatTitle?: string;
-  revision?: number; updatedAt: string; preview: string; busy: boolean; queued?: number;
-  progress?: string; model?: string; effort?: string;
-  activeTurnId?: string; startedAt?: string; lastActivityAt?: string;
-};
+import type { PermissionCheck } from '../../src/feishu-permissions';
+
 export type Config = {
   appId: string; hasSecret: boolean; enabled: boolean; allowedActors: string[];
+  groupWorkspace?: string;
+  actors?: Record<string, Profile>;
   defaultWorkspace: string; model: string; effort: string; progress: boolean; autoNotifyDesktop: boolean;
   desktopNotificationMode: 'all' | 'long'; desktopNotificationMinMinutes: number;
   notifyDesktopRequests?: boolean; notifyConnectionIssues?: boolean;
   desktopNotificationTarget?: DesktopNotificationTarget | null;
-  hermesNotificationTarget?: DesktopNotificationTarget | null;
+  adminId?: string; allowedGroups?: string[]; groups?: Record<string, {name?:string; avatar?:string; alias?:string; mode:'off'|'all'}>;
+  departedGroupNames?: Record<string, string>;
+  commonInstructions?: string; roleInstructions?: string; privateRoleInstructions?: string;
+  instructionDefaults?: Record<'commonInstructions' | 'privateRoleInstructions' | 'roleInstructions', string>;
 };
 export type DesktopNotificationTarget = { chatId: string; actorId: string; botAppId: string };
-export type NotificationTarget = DesktopNotificationTarget & { botId: string; botName: string; engine?: 'codex' | 'hermes' };
-export type PendingRequest = {
-  id: string; chatId: string; kind: 'approval' | 'question'; title: string; text: string;
-  questions?: { id: string; question: string; options?: { label: string; description?: string }[] }[];
-};
+export type Profile = { name?: string; alias?: string; sender?: string; avatar?: string };
+export type Task = { id:string; actorId:string; chatId:string; at:string; updatedAt:string; status:string; sender?:string; summary?:string; group:boolean };
+export type TaskDetail = { id:string; cwd:string; threadId?:string; turnId?:string; title?:string; request?:string; result?:string; error?:string };
 export type AppState = {
   csrfToken: string;
+  activeWork?: boolean;
   service: { name: string; version: string; uptimeSeconds: number; startedAt: string };
   config: Config;
-  connection: { status: 'stopped' | 'connecting' | 'connected' | 'error'; detail?: string };
-  connectionSummary?: { status: 'stopped' | 'connecting' | 'connected' | 'error'; detail?: string; connected: number; total: number };
+  connection: { status: 'stopped' | 'connecting' | 'connected' | 'error'; detail?: string;  };
+  permissionCheck?: PermissionCheck;
   codex: { available: boolean; authenticated?: boolean; version?: string; mode?: string; error?: string };
   runtime?: DesktopStatus;
-  conversations: Conversation[];
-  notificationTargets?: NotificationTarget[];
-  bots?: BotProfile[];
+  notificationTargets?: DesktopNotificationTarget[];
+  migration?: {id:string; name:string; appId:string}[];
+  groupSessions?: Record<string, { threadId:string; createdAt?:string; cwd:string; busy:boolean }>;
+  groupsSyncedAt?: string;
+  operations?: Task[];
   pendingActors: { actorId: string; chatId: string; lastSeenAt: string; botId?: string; botName?: string }[];
   pendingGroups?: { botId: string; chatId: string; title?: string; actorId?: string; lastSeenAt?: string }[];
-  pendingRequests: PendingRequest[];
   logs: { id: string; at: string; level: 'info' | 'warn' | 'error'; text: string }[];
-};
-export type BotProfile = {
-  id: string; name: string; appId: string; hasSecret: boolean; enabled: boolean;
-  engine?: 'codex' | 'hermes';
-  engineStatus?: { available: boolean; error?: string };
-  allowedActors: string[]; allowedGroups: string[]; roleInstructions: string; model: string; effort: string;
-  includeGroupContext?: boolean;
-  privateRoleInstructions?: string;
-  connection: AppState['connection'];
 };
 export type DesktopStatus = {
   codexUpdate?: { state: 'recovering' | 'expired'; message: string };
   shellVersion?: string;
-  state?: string; canWrite?: boolean; reason?: string; actionError?: string;
+  state?: string; canWrite?: boolean; reason?: string; actionError?: string; preferencesWarning?: string;
   phase?: string; message?: string; error?: string;
   runtime?: { state?: string; status?: string; detail?: string };
   bridge?: { state?: string; status?: string; detail?: string };

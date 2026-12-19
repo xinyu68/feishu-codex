@@ -133,10 +133,14 @@ test('tree stop removes an orphaned child and leaves an unrelated process alive'
   let childPid;
   try {
     childPid = Number((await once(parent.stdout, 'data'))[0].toString().trim());
-    const snapshot = await inspectWindows(root, [18792], [parent.pid, childPid]);
+    const snapshot = await inspectWindows(root, [18792], [parent.pid, childPid, unrelated.pid]);
     const record = snapshot.processes.find(value => value.pid === parent.pid);
     const captured = await captureProcessTree(root, directory, record);
     assert.ok(captured.tree.some(value => value.pid === childPid));
+    // Simulate a captured PID being reused by an unrelated instance of the same executable.
+    const reused = snapshot.processes.find(value => value.pid === unrelated.pid);
+    assert.ok(reused);
+    captured.tree.push({ ...reused, startedAt: '2001-01-01T00:00:00.0000000Z' });
     const exited = once(parent, 'exit'); parent.stdin.write('exit'); await exited;
     process.kill(childPid, 0);
     await stopVerified(root, directory, captured);

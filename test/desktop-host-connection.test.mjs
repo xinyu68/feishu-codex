@@ -25,9 +25,16 @@ function fixture() {
 
 test('a running task can register its first endpoint late and connect without a click or relaunch', async () => {
   const f = fixture();
-  for (const at of [0, 14_500, 16_000, 20_000, 72_000, 121_000]) {
+  for (const at of [0, 14_500, 16_000, 20_000, 72_000, 89_999]) {
     f.at = at;
     assert.equal((await f.host.poll()).hostConnecting, true);
+  }
+  for (const at of [90_000, 121_000]) {
+    f.at = at;
+    const status = await f.host.poll();
+    assert.equal(status.state, 'error');
+    assert.equal(status.canWrite, false);
+    assert.match(status.reason, /长时间未响应/);
   }
   f.live = { saved: { pid: 2 }, status: ready };
   assert.equal(await f.host.poll(), ready);

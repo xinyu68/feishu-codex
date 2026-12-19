@@ -5,8 +5,8 @@ import path from 'node:path';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { FeishuClient, parseMessageEvent, quotedMessageText } from '../src/feishu.js';
-import type { FeishuOptions, InboundMessage } from '../src/types.js';
+import { FeishuClient, isAllowedCommand, parseMessageEvent, quotedMessageText } from '../src/feishu.js';
+import type { FeishuOptions, GroupEvent, InboundMessage } from '../src/types.js';
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const mention = (id = 'ou_bot', key = '@_user_1', name = '产品经理') => ({ key, id: { open_id: id }, name });
@@ -18,16 +18,16 @@ const groupEvent = (text = '@_user_1 请分析需求', mentions = [mention()]) =
 function harness(options: Partial<FeishuOptions> = {}, identity: unknown = { code: 0, bot: { open_id: 'ou_bot' } }) {
   let dispatcher: Lark.EventDispatcher;
   const messages: InboundMessage[] = [];
-  const observed: InboundMessage[] = [];
   const logs: string[] = [];
   const requests: unknown[] = [];
+  const responses: unknown[] = [];
+  const groupRequest = async (payload: unknown) => { requests.push(payload); return responses.shift(); };
   let downloads = 0;
   let quoteReads = 0;
   let quoted: unknown = { code: 0, data: { items: [] } };
   const client = new FeishuClient({
     appId: 'cli_1234567890abcdef', appSecret: 'test-secret', attachmentDir: os.tmpdir(),
     onMessage: async message => { messages.push(message); },
-    onGroupMessage: async message => { observed.push(message); },
     allowGroup: chatId => chatId === 'oc_group',
     allowAttachments: actorId => actorId === 'ou_actor',
     onStatus: () => {}, log: (_level, message) => { logs.push(message); },
@@ -40,7 +40,9 @@ function harness(options: Partial<FeishuOptions> = {}, identity: unknown = { cod
         return identity;
       },
       im: { v1: {
+        chat: { list: groupRequest },
         message: {
+          list: groupRequest,
           get: async () => { quoteReads++; return quoted; },
           create: async () => ({ code: 0, data: { message_id: 'om_error' } }),
         },
@@ -53,11 +55,11 @@ function harness(options: Partial<FeishuOptions> = {}, identity: unknown = { cod
     ws: { start: async input => { dispatcher = input.eventDispatcher; }, close: () => {} },
   });
   return {
-    client, messages, observed, logs, requests,
+    client, messages, logs, requests, responses,
     get downloads() { return downloads; }, get quoteReads() { return quoteReads; },
     setQuote: (value: unknown) => { quoted = value; },
-    async event(value: unknown) {
-      await dispatcher.invoke({ schema: '2.0', header: { event_type: 'im.message.receive_v1' }, event: value }, { needCheck: false });
+    async event(value: unknown, type = 'im.message.receive_v1', header = {}) {
+      await dispatcher.invoke({ schema: '2.0', header: { event_type: type, ...header }, event: value }, { needCheck: false });
       await tick();
     },
   };
@@ -81,7 +83,6 @@ test('bare group mentions survive parsing for acknowledgement and authorization'
     const parsed = parseMessageEvent(event, options);
     assert.equal(parsed?.message.mentionOnly, true);
     assert.equal(parsed?.message.text, '');
-    assert.equal(parsed?.observation, undefined);
   }
   assert.equal(parseMessageEvent(groupEvent('@产品经理', []), options), undefined);
   assert.equal(parseMessageEvent(groupEvent('@_user_1', [mention('ou_other')]), options), undefined);
@@ -112,56 +113,51 @@ test('bare mentions in an unknown group reach the authorization handler', async 
   await h.event(groupEvent('@_user_1'));
   assert.equal(h.messages.length, 1);
   assert.equal(h.messages[0]?.mentionOnly, true);
-  assert.equal(h.observed.length, 0);
 });
 
 test('mention replacement keeps other recipients and avoids overlapping mention keys', () => {
   const event = groupEvent('@_user_1 请参考 @_user_10 的意见', [mention(), mention('ou_other', '@_user_10', '开发')]);
   assert.equal(parseMessageEvent(event, { botOpenId: 'ou_bot' })?.message.text, '请参考 @开发 的意见');
-  const observed = parseMessageEvent(event, { botOpenId: 'ou_test', observeGroup: true });
-  assert.equal(observed?.message.text, '@产品经理 请参考 @开发 的意见');
-  assert.equal(observed?.observation, true);
+  assert.equal(parseMessageEvent(event, { botOpenId: 'ou_test' }), undefined);
 });
 
-test('authorized plain group messages are context only and never start a task', async t => {
+test('enabled groups ignore plain messages and mentions of other users', async t => {
   const h = harness(); t.after(() => h.client.close());
   await h.client.start();
   await h.event(groupEvent('我们先讨论一下需求', []));
   await h.event(groupEvent('@_user_1 开发一下', [mention('ou_developer', '@_user_1', '开发')]));
   assert.equal(h.messages.length, 0);
-  assert.deepEqual(h.observed.map(message => message.text), ['我们先讨论一下需求', '@开发 开发一下']);
   await h.event(groupEvent());
   assert.equal(h.messages.length, 1);
-  assert.equal(h.observed.length, 2);
+  assert.equal(h.messages[0]?.text, '请分析需求');
   assert.deepEqual(h.requests, [{ url: '/open-apis/bot/v3/info', method: 'GET' }]);
 });
 
-test('unknown groups only surface explicit mentions for authorization; background is ignored', async t => {
+test('unknown groups only surface explicit mentions for authorization', async t => {
   const h = harness({ allowGroup: () => false }); t.after(() => h.client.close());
   await h.client.start();
   await h.event(groupEvent('普通讨论', []));
   await h.event(groupEvent());
-  assert.equal(h.observed.length, 0);
   assert.equal(h.messages.length, 1);
   assert.equal(h.messages[0]?.chatId, 'oc_group');
 });
 
-test('unapproved actors do not enter the shared group journal', async t => {
-  const h = harness({ allowAttachments: () => false }); t.after(() => h.client.close());
-  await h.client.start();
-  await h.event(groupEvent('未授权用户的普通讨论', []));
-  await h.event(groupEvent());
-  assert.equal(h.observed.length, 0);
-  assert.equal(h.messages.length, 1);
+test('group messages without an explicit bot mention are dropped before reading their body', () => {
+  for (const mentions of [[], [mention('ou_other')], [mention('all')]]) {
+    const event = groupEvent('无关讨论', mentions);
+    let reads = 0;
+    Object.defineProperty(event.message, 'content', { get() { reads++; return '{}'; } });
+    assert.equal(parseMessageEvent(event, { botOpenId: 'ou_bot' }), undefined);
+    assert.equal(reads, 0);
+  }
 });
 
-test('bot messages never trigger work or shared context, even when mentioning this bot', async t => {
+test('bot messages never trigger work, even when mentioning this bot', async t => {
   const h = harness(); t.after(() => h.client.close());
   await h.client.start();
   const event = groupEvent(); event.sender.sender_type = 'app';
   await h.event(event);
   assert.equal(h.messages.length, 0);
-  assert.equal(h.observed.length, 0);
 });
 
 test('identity lookup failures stop group handling without disabling private conversations', async t => {
@@ -173,7 +169,6 @@ test('identity lookup failures stop group handling without disabling private con
   await h.event(direct);
   assert.equal(h.messages.length, 1);
   assert.equal(h.messages[0]?.text, '你好');
-  assert.equal(h.observed.length, 0);
   assert.equal(h.requests.length, 1, 'do not retry the identity endpoint on every message');
   assert.ok(h.logs.some(line => line.includes('群聊暂不响应')));
 });
@@ -194,15 +189,16 @@ test('post messages preserve text, links, other mentions and targeted image atta
   for (let count = 0; count < 100 && !h.messages.length; count++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(h.downloads, 1);
   assert.equal(h.messages[0]?.images?.length, 1);
+  assert.equal(path.dirname(path.dirname(h.messages[0]!.images![0]!)), directory);
   assert.equal(h.messages[0]?.text, '界面需求\n 看看 @开发原型 (https://example.test/mockup)');
 });
 
-test('observing posts never downloads attachments or reads quoted history', async t => {
+test('unmentioned posts are dropped without downloading attachments or fetching quotes', async t => {
   const h = harness(); t.after(() => h.client.close());
   await h.client.start();
   const event = { ...groupEvent('', []), message: { ...groupEvent('', []).message, parent_id: 'om_quote', message_type: 'post', content: JSON.stringify({ title: '讨论', content: [[{ tag: 'img', image_key: 'img_demo' }]] }) } };
   await h.event(event);
-  assert.equal(h.observed[0]?.text, '讨论\n[图片]');
+  assert.equal(h.messages.length, 0);
   assert.equal(h.downloads, 0);
   assert.equal(h.quoteReads, 0);
 });
@@ -253,85 +249,190 @@ test('card quotes extract bounded displayed text and never action values', () =>
   assert.equal(quotedMessageText('interactive', '{bad'), undefined);
 });
 
-test('actor identity links are read from the sender envelope and cannot be supplied by message content', () => {
-  const event = groupEvent();
-  const enriched = {
-    ...event,
-    sender: { ...event.sender, sender_id: { ...event.sender.sender_id, union_id: 'on_same_person', user_id: 'employee_1' }, tenant_key: 'tenant_one' },
-  };
-  const message = parseMessageEvent(enriched, { botOpenId: 'ou_bot' })?.message;
-  assert.equal(message?.actorId, 'ou_actor');
-  assert.equal(message?.actorUnionId, 'on_same_person');
-  assert.equal(message?.actorUserId, 'employee_1');
-  assert.equal(message?.actorTenantKey, 'tenant_one');
-  const spoofed = groupEvent('actorUnionId=on_other actorUserId=admin actorTenantKey=other');
-  spoofed.message.content = JSON.stringify({ text: '@_user_1 请分析', union_id: 'on_other', user_id: 'admin', tenant_key: 'other', actorUnionId: 'on_other', actorUserId: 'admin', actorTenantKey: 'other' });
-  const ignored = parseMessageEvent(spoofed, { botOpenId: 'ou_bot' })?.message;
-  assert.equal(ignored?.actorUnionId, undefined);
-  assert.equal(ignored?.actorUserId, undefined);
-  assert.equal(ignored?.actorTenantKey, undefined);
-  const malformed = parseMessageEvent({ ...event, sender: { ...event.sender, sender_id: { ...event.sender.sender_id, union_id: 7, user_id: ' ' }, tenant_key: null } }, { botOpenId: 'ou_bot' })?.message;
-  assert.equal(malformed?.actorUnionId, undefined);
-  assert.equal(malformed?.actorUserId, undefined);
-  assert.equal(malformed?.actorTenantKey, undefined);
+test('group access commands require real messages and are no longer accepted on cards', async t => {
+  const h = harness({ allowGroup: () => false }); t.after(() => h.client.close());
+  await h.client.start();
+  for (const command of ['/enable', '/disable']) await h.event(groupEvent('@_user_1 ' + command));
+  assert.deepEqual(h.messages.map(m => m.text), ['/enable', '/disable']);
+  for (const command of ['/enable', '/enable 0', '/disable', '/skip 1']) assert.equal(isAllowedCommand(command), false);
 });
 
-test('authorized group observations preserve identity links without turning them into execution requests', async t => {
+test('group lifecycle events include SDK header metadata and never trigger chat', async t => {
+  const events: GroupEvent[] = [];
+  const h = harness({ allowGroup: () => false, onGroupEvent: event => { events.push(event); } });
+  t.after(() => h.client.close());
+  await h.client.start();
+  const chat_id = 'oc_team';
+  await h.event({ chat_id, name: ' 研发群 ' }, 'im.chat.member.bot.added_v1', { create_time: '1758710000000', event_id: 'evt1' });
+  await h.event({ chat_id, after_change: { name: '团队', avatar: 'default-avatar-key' } }, 'im.chat.updated_v1');
+  await h.event({ chat_id }, 'im.chat.member.bot.deleted_v1');
+  await h.event({ chat_id }, 'im.chat.disbanded_v1');
+  await h.event({ chat_id: 'ou_user' }, 'im.chat.disbanded_v1');
+  await h.event({ chat_id }, 'im.chat.member.bot.deleted_v1', { app_id: 'cli_other' });
+  assert.deepEqual(events, [
+    { kind: 'added', chatId: chat_id, name: '研发群', at: 1758710000000, eventId: 'evt1' },
+    { kind: 'updated', chatId: chat_id, name: '团队' },
+    { kind: 'removed', chatId: chat_id }, { kind: 'disbanded', chatId: chat_id },
+  ]);
+  assert.deepEqual(h.messages, []);
+});
+
+test('group snapshots read all pages, collapse duplicates and distinguish dissolved groups', async () => {
+  const h = harness();
+  h.responses.push(
+    { code: 0, data: { has_more: true, page_token: 'next', items: [{ chat_id: 'oc_a' }, { chat_id: 'oc_dm', chat_mode: 'p2p' }] } },
+    { code: 0, data: { has_more: false, items: [
+      { chat_id: 'oc_a', chat_mode: 'topic', name: '讨论', avatar: 'https://example.test/pic' },
+      { chat_id: 'oc_b', chat_status: 'dissolved' }, { chat_id: 'oc_c', chat_status: 'dissolved_save' },
+    ] } },
+  );
+  assert.deepEqual(await h.client.listGroups(), [
+    { chatId: 'oc_a', name: '讨论', avatar: 'https://example.test/pic' },
+    { chatId: 'oc_b', dissolved: true }, { chatId: 'oc_c', dissolved: true },
+  ]);
+  assert.deepEqual(h.requests, [{ params: { page_size: 100 } }, { params: { page_size: 100, page_token: 'next' } }]);
+  h.responses.push({ code: 0, data: { has_more: false, items: [] } });
+  assert.deepEqual(await h.client.listGroups(), []);
+});
+
+test('incomplete group pages do not report a removal', async () => {
+  const page = { code: 0, data: { items: [{ chat_id: 'oc_team' }], has_more: true, page_token: 'again' } };
+  for (const bad of [page, { code: 99991672 }, { code: 0, data: {} },
+    { code: 0, data: { items: [], has_more: true } }, { code: 0, data: { items: [{}], has_more: false } }]) {
+    const h = harness();
+    h.responses.push(page, bad);
+    await assert.rejects(h.client.listGroups());
+    assert.equal(h.requests.length, 2);
+  }
+});
+
+test('explicit mentions fetch quoted discussions and previous bot replies on demand', async t => {
   const h = harness(); t.after(() => h.client.close());
   await h.client.start();
-  const event = groupEvent('先讨论需求', []);
-  await h.event({ ...event, sender: { ...event.sender, sender_id: { ...event.sender.sender_id, union_id: 'on_person', user_id: 'employee_2' }, tenant_key: 'tenant_two' } });
+  const discussion = groupEvent('普通讨论', []);
+  await h.event(discussion);
+  const reply = groupEvent('@_user_1 分析这条消息');
+  const ask = (id: string, parent_id: string) => h.event({
+    ...reply, message: { ...reply.message, message_id: id, parent_id },
+  });
   assert.equal(h.messages.length, 0);
-  assert.equal(h.observed.length, 1);
-  assert.equal(h.observed[0]?.actorUnionId, 'on_person');
-  assert.equal(h.observed[0]?.actorUserId, 'employee_2');
-  assert.equal(h.observed[0]?.actorTenantKey, 'tenant_two');
-  const denied = harness({ allowAttachments: () => false }); t.after(() => denied.client.close());
-  await denied.client.start();
-  await denied.event({ ...event, sender: { ...event.sender, sender_id: { ...event.sender.sender_id, union_id: 'on_person' }, tenant_key: 'tenant_two' } });
-  assert.equal(denied.observed.length, 0);
+  assert.equal(h.quoteReads, 0);
+  h.setQuote({ code: 0, data: { items: [{
+    message_id: discussion.message.message_id, chat_id: 'oc_group', msg_type: 'text',
+    body: { content: JSON.stringify({ text: '编辑后的讨论' }) },
+  }] } });
+  await ask('om_first', discussion.message.message_id);
+  assert.equal(h.messages[0]?.quotedText, '编辑后的讨论');
+  const card = { message_id: 'om_card', chat_id: 'oc_group', msg_type: 'interactive',
+    sender: { sender_type: 'app', id: 'ou_bot' },
+    body: { content: JSON.stringify({ elements: [{ tag: 'markdown', content: '历史分析' }] }) } };
+  h.setQuote({ code: 0, data: { items: [card] } });
+  await ask('om_second', card.message_id);
+  assert.equal(h.messages[1]?.quotedBot, true);
+  assert.equal(h.messages[1]?.quotedText, '历史分析');
+  h.setQuote({ code: 0, data: { items: [{ ...card, deleted: true }] } });
+  await ask('om_third', card.message_id);
+  assert.equal(h.messages[2]?.quoteUnavailable, true);
+  assert.equal(h.messages[2]?.quotedText, undefined);
+  assert.equal(h.quoteReads, 3);
 });
 
-test('multiple clients publish their own bot identity and continue routing only their own mentions', async t => {
-  const firstIdentities: Array<{ openId: string; name: string }> = [];
-  const secondIdentities: Array<{ openId: string; name: string }> = [];
-  const first = harness({ appId: 'cli_1111111111111111', onBotIdentity: identity => { firstIdentities.push(identity); } }, { code: 0, bot: { open_id: 'ou_product', app_name: '产品经理' } });
-  const second = harness({ appId: 'cli_2222222222222222', onBotIdentity: identity => { secondIdentities.push(identity); } }, { code: 0, bot: { open_id: 'ou_developer', app_name: '开发人员' } });
-  t.after(async () => { await first.client.close(); await second.client.close(); });
-  await Promise.all([first.client.start(), second.client.start()]);
-  await first.client.start();
-  assert.deepEqual(firstIdentities, [{ openId: 'ou_product', name: '产品经理' }]);
-  assert.deepEqual(secondIdentities, [{ openId: 'ou_developer', name: '开发人员' }]);
-  const toProduct = groupEvent('@_user_1 分析需求', [mention('ou_product')]);
-  const toDeveloper = groupEvent('@_user_1 开始开发', [mention('ou_developer', '@_user_1', '开发人员')]);
-  for (const event of [toProduct, toDeveloper]) await Promise.all([first.event(event), second.event(event)]);
-  assert.deepEqual(first.messages.map(message => message.text), ['分析需求']);
-  assert.deepEqual(second.messages.map(message => message.text), ['开始开发']);
-  assert.equal(firstIdentities.length, 1);
-  assert.equal(secondIdentities.length, 1);
-  const robotReply = { ...toDeveloper, sender: { ...toDeveloper.sender, sender_type: 'app' } };
-  await Promise.all([first.event(robotReply), second.event(robotReply)]);
-  assert.equal(first.messages.length, 1);
-  assert.equal(second.messages.length, 1);
+const questionTime = Date.parse('2026-12-18T08:26:15.500Z');
+const question: InboundMessage = {
+  chatType: 'group', chatId: 'oc_group', id: 'om_question', actorId: 'ou_actor',
+  text: '刚才说的那个问题呢？', at: new Date(questionTime).toISOString(),
+};
+const previous = (id: string, age: number, text = id) => ({
+  message_id: id, chat_id: 'oc_group', msg_type: 'text', create_time: String(questionTime - age),
+  body: { content: JSON.stringify({ text }) },
 });
 
-test('identity callbacks are optional and receive no invented name or identity after a failed lookup', async t => {
-  const identities: Array<{ openId: string; name: string }> = [];
-  const unnamed = harness({ onGroupMessage: undefined, allowGroup: undefined, onBotIdentity: identity => { identities.push(identity); } });
-  t.after(() => unnamed.client.close());
-  await unnamed.client.start();
-  assert.deepEqual(identities, [{ openId: 'ou_bot', name: '' }]);
-  const failed = harness({ onBotIdentity: identity => { identities.push(identity); } }, { code: 0, bot: {} });
-  t.after(() => failed.client.close());
-  await failed.client.start();
-  assert.equal(identities.length, 1);
+test('on-demand context is limited to recent text in the original group, ordered and deduplicated', async t => {
+  const h = harness(); t.after(() => h.client.close());
+  await h.client.start();
+  const count = h.requests.length;
+  h.responses.push({ code: 0, data: { has_more: true, items: [
+    previous('om_question', 100), previous('om_newer', -1), previous('om_equal', 0), previous('om_expired', 600001),
+    { ...previous('om_other', 300), chat_id: 'oc_other' }, { ...previous('om_gone', 500), deleted: true },
+    { ...previous('om_attachment', 400), msg_type: 'file' }, { ...previous('om_card', 300), msg_type: 'interactive' },
+    { ...previous('om_first', 600000), sender: { sender_name: '李四' } },
+    { ...previous('om_last', 1), chat_id: undefined, msg_type: 'post', body: {content: JSON.stringify({
+      content: [[{ tag: 'text', text: '正文' }, { tag: 'img', image_key: 'private' }]],
+    })} },
+    previous('om_middle', 3000), previous('om_middle', 3000),
+  ] } });
+  const result = JSON.parse(await h.client.groupContext(question));
+  assert.equal(result[0].sender, '李四');
+  assert.deepEqual(result.map((r: { text: string }) => r.text), ['om_first', 'om_middle', '正文']);
+  assert.equal(h.downloads, 0);
+  assert.deepEqual(h.requests.slice(count), [{ params: {
+    container_id_type: 'chat', container_id: 'oc_group', sort_type: 'ByCreateTimeDesc', page_size: 20, with_sender_name: true,
+    start_time: String(Math.floor(questionTime / 1000) - 600), end_time: String(Math.ceil(questionTime / 1000)),
+  } }]);
 });
 
-test('a failing identity observer does not disable successfully identified group messages', async t => {
-  const h = harness({ onBotIdentity: () => { throw new Error('identity observer unavailable'); } });
-  t.after(() => h.client.close());
-  await h.client.start(); await h.event(groupEvent());
-  assert.equal(h.messages.length, 1);
-  assert.ok(h.logs.some(line => line.includes('身份信息同步失败')));
-  assert.equal(h.logs.some(line => line.includes('群聊暂不响应')), false);
+test('topic context uses the event thread and omits the already quoted message', async t => {
+  const h = harness(); t.after(() => h.client.close());
+  await h.client.start();
+  const event = groupEvent();
+  const count = h.requests.length;
+  await h.event({ ...event, message: { ...event.message, thread_id: 'omt_discussion', create_time: String(questionTime) } });
+  assert.equal(h.requests.length, count);
+  assert.equal(h.messages[0]?.inThread, true);
+  h.responses.push({ code: 0, data: { items: [
+    { ...previous('om_wrong', 100), thread_id: 'omt_other' }, previous('om_expired', 600001),
+    { ...previous('om_quote', 1000), thread_id: 'omt_discussion' },
+    { ...previous('om_topic', 2000), thread_id: 'omt_discussion' },
+  ] } });
+  const result = JSON.parse(await h.client.groupContext({ ...h.messages[0]!, replyTo: 'om_quote' }));
+  assert.deepEqual(result.map((r: { text: string }) => r.text), ['om_topic']);
+  assert.deepEqual(h.requests.slice(count), [{ params: {
+    container_id_type: 'thread', container_id: 'omt_discussion', sort_type: 'ByCreateTimeDesc', page_size: 20, with_sender_name: true,
+  } }]);
+});
+
+test('a matching reply chain takes priority over unrelated messages in the chat', async t => {
+  const h = harness(); t.after(() => h.client.close());
+  await h.client.start();
+  h.responses.push({ code: 0, data: { items: [
+    previous('om_other', 20), { ...previous('om_quote', 1000), root_id: 'om_root' },
+    previous('om_root', 5000), { ...previous('om_related', 2000), root_id: 'om_root' },
+  ] } });
+  const result = JSON.parse(await h.client.groupContext({ ...question, replyTo: 'om_quote' }));
+  assert.deepEqual(result.map((r: { text: string }) => r.text), ['om_root', 'om_related']);
+});
+
+test('context bounds include serialization overhead, favor the latest text and never reuse earlier results', async t => {
+  const h = harness(); t.after(() => h.client.close());
+  await h.client.start();
+  h.responses.push({ code: 0, data: { items: Array.from({length: 28}, (_, i) => previous('om_' + i, 100 - i)) } },
+    { code: 0, data: { items: [previous('om_long', 100, '"\n'.repeat(7000) + '内容'), previous('om_last', 1)] } },
+    { code: 0, data: { items: [] } });
+  const first = JSON.parse(await h.client.groupContext(question));
+  assert.equal(first.length, 20);
+  assert.equal(first[0].text, 'om_8');
+  const next = await h.client.groupContext(question);
+  assert.ok(next.length <= 5000);
+  assert.equal(JSON.parse(next).at(-1).text, 'om_last');
+  assert.ok(JSON.parse(next)[0].text.length > 1000);
+  assert.equal(await h.client.groupContext(question), '');
+});
+
+test('context rejects private chats and revoked access before and after a read, with opaque errors', async t => {
+  let allowed = true;
+  const h = harness({ allowGroup: () => allowed }); t.after(() => h.client.close());
+  await h.client.start();
+  const count = h.requests.length;
+  await assert.rejects(h.client.groupContext({ ...question, chatType: 'p2p' }));
+  await assert.rejects(h.client.groupContext({ ...question, localOnly: true }));
+  await assert.rejects(h.client.groupContext({ ...question, actorId: 'ou_blocked' }));
+  allowed = false;
+  await assert.rejects(h.client.groupContext(question));
+  assert.equal(h.requests.length, count);
+  allowed = true;
+  h.responses.push({ code: 99991672, msg: 'private detail' }, { code: 0, data: { items: [previous('om_body', 10)] } });
+  await assert.rejects(h.client.groupContext(question), /^Error: 暂时无法获取群聊背景，请直接引用相关消息。$/);
+  const pending = h.client.groupContext(question);
+  allowed = false;
+  await assert.rejects(pending, /无法获取群聊背景/);
 });

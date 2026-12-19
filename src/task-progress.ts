@@ -53,6 +53,8 @@ export class TaskProgress {
     this.freeze();
     if (!this.delivery) {
       this.finalCard = withoutButtons(card);
+      const actions = card.buttons?.filter(b => /^\/(return|result) /.test(b.command));
+      if (actions?.length) this.finalCard.buttons = actions;
       this.finalOptions = options;
       this.delivery = this.deliverFinal();
     }

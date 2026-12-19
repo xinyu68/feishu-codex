@@ -4,7 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
 import { atomicJson, captureProcessTree, closeWindowVerified, inspectWindows, readJson, runPowerShell, stopVerified } from './windows.mjs';
 import { canonicalEnvironment, canRetireReusedIdentity, desktopMode, matchesEntry, recordedProcessState, RestartBudget, samePath, sameProcess, writePermission } from './lifecycle.mjs';
@@ -76,6 +76,8 @@ export async function runtimeProbe(url, { idle = false, account = false, details
       } while (cursor);
       const tasks = [];
       for (const threadId of ids) tasks.push(await inspectTask(rpc, threadId, { generation: id => generations.get(id) || 0 }));
+      // A turn can start in a newly loaded thread while the listed threads are being checked.
+      for (const id of generations.keys()) if (!ids.has(id)) tasks.push({ id, title: '新会话' });
       for (const task of tasks) if (generations.get(task.id)) { task.active = true; task.reason = '刚刚收到任务开始事件'; }
       const active = tasks.filter(task => task.active).length;
       return { ready: true, active, ...(details ? { tasks: tasks.filter(task => task.active) } : {}) };
@@ -181,6 +183,16 @@ async function runHost(options, dataDir, directory, log, startup) {
       await atomicJson(path.join(directory, 'managed-skill-home.json'), { schema: 1, owner: managedSkillOwner, codexHome });
     }
   } catch (error) { await log(`内置 Skill 暂未安装：${error.code || error.message}；共享服务继续运行。`); }
+  const cleanupMarker = path.join(directory, 'legacy-cleanup.json');
+  if (await readJson(path.join(directory, 'managed-hermes-homes.json')) && !await readJson(cleanupMarker)) {
+    try {
+      const { removeHermesIntegrations } = await import(pathToFileURL(path.join(root, 'build/server/hermes-cleanup.js')).href);
+      const results = await removeHermesIntegrations({ productRoot: root, dataDir });
+      const statuses = results.map(({ mcp, skill }) => ({ mcp, skill }));
+      await atomicJson(cleanupMarker, { statuses });
+      await log('旧版集成清理结果 ' + JSON.stringify(statuses));
+    } catch (error) { await log('暂未完成旧版集成清理 ' + error.message); }
+  }
   startup.phase('hostState');
   const token = randomBytes(32).toString('hex');
   const stablePipe = savedRuntime.desktopToolsPipe || '\\\\.\\pipe\\feishu-codex-desktop-tools';
@@ -254,7 +266,7 @@ async function runHost(options, dataDir, directory, log, startup) {
       return { exe, args: ['app-server', '-c', 'sandbox_mode="danger-full-access"', '-c', 'approval_policy="never"', '-c', 'features.code_mode_host=true',
         '-c', `mcp_servers.feishu_completion.command=${JSON.stringify(notifyCommand)}`,
         '-c', `mcp_servers.feishu_completion.args=${JSON.stringify([notifyServer])}`,
-        '-c', 'mcp_servers.feishu_completion.tool_timeout_sec=1830',
+        '-c', 'mcp_servers.feishu_completion.tool_timeout_sec=60',
         '-c', `mcp_servers.feishu_completion.env.FEISHU_CODEX_PORT=${JSON.stringify(String(bridgePort))}`,
         ...playwrightMcpOverrides({ root, nodePath: notifyCommand, dataDir }),
         '--listen', wsUrl, '--analytics-default-enabled', '-c', 'plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true'], port: Number(ws.port), entry: null };
@@ -301,6 +313,8 @@ async function runHost(options, dataDir, directory, log, startup) {
         }
       }
     }
+    // A clean shutdown leaves identity files behind. Only charge a failure for this run.
+    const previousRun = item.state === 'stopped' && !item.child;
     let live = item.identity && snapshot.processes.find(candidate => candidate.pid === item.identity.pid);
     const listeners = spec.port ? snapshot.connections.filter(connection => connection.state === 'Listen' && connection.localPort === spec.port) : [];
     if (canRetireReusedIdentity(item.identity, live, spec.entry, listeners, name === 'runtime' ? wsUrl : undefined)) {
@@ -311,7 +325,8 @@ async function runHost(options, dataDir, directory, log, startup) {
       }
       await fs.unlink(path.join(directory, `${name}-identity.json`)).catch(error => { if (error.code !== 'ENOENT') throw error; });
       await log(`${name} 原进程已退出，编号被其他程序复用；仅清除旧记录，未停止其他进程。`);
-      item.identity = null; item.child = null; live = null; item.budget.failed(); item.state = 'backoff';
+      item.identity = null; item.child = null; live = null;
+      if (!previousRun) item.budget.failed();
     }
     if (live && (!sameProcess(item.identity, live) || (spec.entry && (!samePath(live.exe, spec.exe) || !matchesEntry(live, spec.entry))))) {
       item.state = 'blocked'; item.error = '服务身份已变化。请先查看日志，不会停止或接管其他程序。'; return;
@@ -320,7 +335,12 @@ async function runHost(options, dataDir, directory, log, startup) {
       item.state = 'blocked'; item.error = `端口 ${spec.port} 被其他服务占用，未启动重复服务。`; return;
     }
     if (!live) {
-      if (item.identity && item.state !== 'backoff' && item.state !== 'blocked') { item.budget.failed(); item.identity = null; await fs.unlink(path.join(directory, `${name}-identity.json`)).catch(() => {}); }
+      if (item.identity && item.state !== 'backoff' && item.state !== 'blocked') {
+        if (!previousRun) item.budget.failed();
+        if (item.child?.exitCode != null || item.child?.signalCode != null) item.child = null;
+        item.identity = null;
+        await fs.unlink(path.join(directory, `${name}-identity.json`)).catch(() => {});
+      }
       if (item.budget.blocked) { item.state = 'blocked'; item.error = '5 分钟内连续退出 5 次，已停止重试。修复后点击“重试连接”。'; return; }
       if (!item.budget.ready) { item.state = 'backoff'; return; }
       item.state = 'starting'; item.error = '';
@@ -462,11 +482,11 @@ async function runHost(options, dataDir, directory, log, startup) {
       await openCodex({ recovering: true, accountVerified: true });
       updateRecovery.finish(); updateState = null;
       await log('Codex 更新后的飞书连接已恢复，Feishu Codex 及现有任务后台继续运行。');
-      await publish(); return true;
+      await publish(); return { ok: true, message: 'Codex 更新后的连接已恢复。' };
     } catch (error) {
       updateRecovery.failed();
       await log(`Codex 更新后的连接尚未恢复，将自动重试：${error.message}`);
-      return false;
+      return { ok: false, error: error.message };
     }
   }
 
@@ -609,7 +629,9 @@ async function runHost(options, dataDir, directory, log, startup) {
     if (updateRecovery.pending && !recovering) {
       updateRecovery.retry();
       await tick({ recover: false });
-      if (await recoverCodexUpdate()) return { ok: true, message: 'Codex 更新后的连接已恢复。' };
+      const result = await recoverCodexUpdate();
+      if (result) return result;
+      if (updateState?.state === 'recovering') return { ok: true, pending: true, message: updateState.message };
       throw new Error(updateState?.message || 'Codex 更新后的连接正在恢复，请稍后重试。');
     }
     if (desktop.mode === 'shared') {
@@ -743,7 +765,7 @@ async function runHost(options, dataDir, directory, log, startup) {
               if (!state.csrfToken) return;
               await fetch(`http://127.0.0.1:${bridgePort}/api/shutdown`, { method: 'POST', signal: controller.signal,
                 headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': state.csrfToken }, body: JSON.stringify({ confirmed: true }) });
-              // Give the owned bridge and Hermes worker time to release normally.
+              // Give the owned bridge time to release normally.
               const bridge = components.bridge;
               if (bridge.child) await waitForChildExit(bridge.child, 3500);
             } finally { clearTimeout(timeout); }
@@ -803,8 +825,9 @@ async function runHost(options, dataDir, directory, log, startup) {
       if (components.runtime.identity && current.processes.some(candidate => sameProcess(components.runtime.identity, candidate))) {
         // The bridge is now stopped, so no accepted Feishu/UI submission can
         // cross this final idle barrier before the runtime is stopped.
-        const final = await timed('finalTaskCheck', () => probe(wsUrl, { idle: true, details: true, timeout: 20_000 }));
-        if (final.active) throw new Error('检测到刚刚开始的任务，已保留连接服务，请稍后重试退出。');
+        await timed('finalTaskCheck', () => checkIdleServices({
+          runtime: () => probe(wsUrl, { idle: true, details: true, timeout: 20_000 }),
+        }));
       }
       // Both processes have independent verified identities. Neither accepts
       // new work after the bridge stops, so they can release in parallel.

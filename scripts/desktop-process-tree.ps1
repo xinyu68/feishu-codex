@@ -27,7 +27,7 @@ function Get-PreservedProcessIds($Snapshot, $PreserveExecutables) {
             $record = Get-ProcessIdentity $candidate
             if ($record) { $exe = $record.exe }
         }
-        if ($exe -and @($PreserveExecutables | Where-Object { $_ -ieq $exe }).Count) { $found[[int]$candidate.ProcessId] = $candidate }
+        if ($exe -and $PreserveExecutables -contains $exe) { $found[[int]$candidate.ProcessId] = $candidate }
     }
     do {
         $changed = $false
@@ -71,8 +71,9 @@ function Stop-OwnedProcessTree($Identities, $PreserveExecutables = @()) {
     if (-not $known.Count) { return }
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {
-        $live = @()
         $snapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        $byId = @{}
+        foreach ($entry in $snapshot) { $byId[[int]$entry.ProcessId] = $entry }
         $preserved = Get-PreservedProcessIds $snapshot $PreserveExecutables
         foreach ($pidToPreserve in @($preserved.Keys)) { $known.Remove($pidToPreserve) }
         $expanded = @{}
@@ -80,14 +81,18 @@ function Stop-OwnedProcessTree($Identities, $PreserveExecutables = @()) {
         # must not rebuild the same subtree once per captured child.
         foreach ($identity in @($known.Values | Sort-Object { [DateTimeOffset]::Parse($_.startedAt) })) {
             if ($expanded.ContainsKey([int]$identity.pid)) { continue }
-            $candidate = $snapshot | Where-Object ProcessId -eq $identity.pid
+            $candidate = $byId[[int]$identity.pid]
             if (-not (Test-ProcessIdentity $identity $candidate)) { continue }
             foreach ($child in @(Get-OwnedProcessTree $identity $snapshot $PreserveExecutables $preserved)) { $known[$child.pid] = $child; $expanded[$child.pid] = $true }
         }
+        $verified = @()
         $pending = @()
+        $handles = @{}
         try {
+            # Enumerate once per pass. Only open and verify handles for the known tree.
+            foreach ($process in (Get-Process -ErrorAction Stop)) { $handles[[int]$process.Id] = $process }
             foreach ($identity in @($known.Values | Sort-Object { [DateTimeOffset]::Parse($_.startedAt) })) {
-                $handle = Get-Process -Id $identity.pid -ErrorAction SilentlyContinue
+                $handle = $handles[[int]$identity.pid]
                 if (-not $handle) { continue }
                 try {
                     # Retain the handle: PID reuse must never redirect Kill().
@@ -96,19 +101,25 @@ function Stop-OwnedProcessTree($Identities, $PreserveExecutables = @()) {
                     if ($handle.Path -ine $identity.exe -or ($ticks - ($ticks % 10)) -ne [DateTimeOffset]::Parse($identity.startedAt).UtcDateTime.Ticks) {
                         # A still-live recorded identity must not silently count as
                         # stopped when Windows temporarily cannot expose its path.
-                        $candidate = $snapshot | Where-Object ProcessId -eq $identity.pid
+                        $candidate = $byId[[int]$identity.pid]
                         if (-not $handle.HasExited -and (Test-ProcessIdentity $identity $candidate)) { throw '退出前无法复核进程身份，已取消后续清理。' }
                         continue
                     }
-                    if (-not $handle.HasExited) {
-                        $handle.Kill()
-                        $live += $identity
-                        $pending += $handle
-                        $handle = $null
-                    }
+                    $verified += $handle
                 } catch {
                     if (-not $handle.HasExited) { throw }
-                } finally { if ($handle) { $handle.Dispose() } }
+                }
+            }
+            # Capture all handles first. Stopping a parent can immediately close
+            # its children, making subsequent attempts to open their PIDs costly.
+            foreach ($handle in $verified) {
+                try {
+                    if ($handle.HasExited) { continue }
+                    $handle.Kill()
+                    $pending += $handle
+                } catch {
+                    if (-not $handle.HasExited) { throw }
+                }
             }
             # Request every verified process exit first. Waiting two seconds for
             # each parent before signaling its children multiplies shutdown time.
@@ -118,8 +129,8 @@ function Stop-OwnedProcessTree($Identities, $PreserveExecutables = @()) {
                 $remaining = [Math]::Max(0, [int]($waitDeadline - [DateTime]::UtcNow).TotalMilliseconds)
                 [void]$handle.WaitForExit($remaining)
             }
-        } finally { foreach ($handle in $pending) { $handle.Dispose() } }
-        if (-not $live.Count) { return }
+        } finally { foreach ($process in $handles.Values) { $process.Dispose() } }
+        if (-not $pending.Count) { return }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)
     throw '仍有本应用的子进程未退出，已取消后续清理。'

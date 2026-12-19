@@ -34,7 +34,7 @@
     # Unknown files and workspace directories are never swept with the root.
     $owned = @('config.json', 'state.json', 'runtime.json', 'service.lock', 'desktop', 'desktop-baseline', 'desktop-launcher',
         'launch-verification', 'migration', 'shared-migration', 'protocol-ts-current', 'launcher.pid',
-        'attachments', 'engine-migrations', 'pending-setup', 'hermes-runtime.json',
+        'attachments', 'engine-migrations', 'single-bot-backup', 'pending-setup', 'hermes-runtime.json',
         'desktop-tools-relay.pid', 'desktop-tools-relay.pid.json', 'desktop-tools-relay.stderr.log', 'desktop-tools-relay.stdout.log',
         'service.stderr.log', 'service.stdout.log', 'shared-codex.pid.json', 'shared-codex.stderr.log', 'shared-codex.stdout.log')
     if (Test-Path -LiteralPath $dataRoot) {

@@ -1,0 +1,190 @@
+import { test, expect } from '@playwright/test';
+
+test('one connection, private administrator, named group grants and notifications persist', async ({ page })=>{
+  page.on('pageerror', error=>{throw error;});
+  await page.goto('http://127.0.0.1:8796');
+  await expect(page.getByRole('textbox',{name:'发送给 Codex 的消息'})).toHaveCount(0);
+  await page.getByLabel('App ID').fill('cli_0123456789abcdef');
+  await page.getByLabel('App Secret').fill('fake-only');
+  await page.getByText('保存并连接').click();
+  await expect(page.getByText('已连接飞书',{exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'运行记录',exact:true})).toBeVisible();
+  await expect(page.getByLabel('App Secret')).toHaveCount(0);
+  await page.getByRole('button',{name:'访问管理'}).click();
+  await expect(page.getByText('需求讨论群')).toHaveCount(0);
+  await expect(page.getByText('测试群聊', {exact:true})).toBeVisible();
+  const base = 'http://127.0.0.1:8796';
+  const state = await (await page.request.get(base+'/api/state')).json();
+  const set = async (route:string, data:object)=>{
+    const res = await page.request.post(base+'/api/'+route, {data, headers:{'X-Bridge-Token':state.csrfToken}});
+    expect(res.ok()).toBe(true);
+  };
+  await set('actors',{actorId:'ou_fixture',allow:true});
+  await set('groups',{chatId:'oc_team',alias:'产品讨论群'});
+  await page.reload();
+  const access=page.getByRole('button',{name:'访问管理',exact:true});
+  await access.click();
+  await page.getByRole('button',{name:/私聊账号/}).click();
+  await expect(page.getByLabel('机器人管理员')).toHaveCount(0);
+  const user=page.locator('.list-row').filter({hasText:'未知用户'}).filter({hasText:'已授权'});
+  await page.locator('.entry').filter({has:user}).locator('.more').click();
+  await page.getByRole('button',{name:'设为管理员',exact:true}).click();
+  await page.getByRole('button',{name:'确认设置',exact:true}).click();
+  await expect(user.getByText('管理员',{exact:true})).toBeVisible();
+  await expect.poll(async()=> (await (await page.request.get(base+'/api/state')).json()).config.adminId).toBe('ou_fixture');
+  const dialog=page.getByRole('dialog');
+  const close=async()=>{
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+  };
+  await user.click();
+  await dialog.getByText('备注与详情').click();
+  await dialog.getByLabel('用户备注').fill('测试账号');
+  await dialog.getByText('保存备注').click();
+  await expect(dialog.locator('strong')).toHaveText('测试账号');
+  await close();
+  await expect(page.locator('.list-row strong').getByText('测试账号')).toBeVisible();
+  await page.getByRole('button',{name:/^群聊/}).first().click();
+  await page.getByText('产品讨论群',{exact:true}).click();
+  await dialog.getByText('备注与详情').click();
+  await dialog.getByLabel('群备注').fill('研发组');
+  await dialog.getByText('保存备注').click();
+  await expect(dialog.locator('strong')).toHaveText('研发组');
+  await dialog.getByText('启用全群').click();
+  await expect(page.getByText(/当前和未来加入/)).toBeVisible();
+  await page.getByText('确认启用').click();
+  await expect(dialog.getByText('已启用',{exact:true})).toBeVisible();
+  await expect(dialog.getByText('自动带入近期群聊背景')).toHaveCount(0);
+  await expect(dialog.getByText(/请先引用原消息/)).toBeVisible();
+  await expect(dialog.getByText(/^工作目录/)).toBeVisible();
+  await close();
+  await page.getByRole('button',{name:'对话与通知'}).click();
+  await expect(page.getByText('群聊默认工作目录')).toBeVisible();
+  await page.getByText('对话指令', {exact:true}).click();
+  const groupRules = page.getByRole('textbox', {name:'群聊指令'});
+  await expect(groupRules).toHaveValue(/普通成员仅可进行只读查询/);
+  await groupRules.fill('群成员只查询日志');
+  await groupRules.blur();
+  await expect.poll(async()=> (await (await page.request.get(base+'/api/state')).json()).config.roleInstructions).toBe('群成员只查询日志');
+  await page.reload();
+  await page.getByRole('button',{name:'对话与通知'}).click();
+  await page.getByText('对话指令', {exact:true}).click();
+  await expect(groupRules).toHaveValue('群成员只查询日志');
+  await page.getByRole('button',{name:'群聊指令恢复默认'}).click();
+  await expect.poll(async()=> (await (await page.request.get(base+'/api/state')).json()).config.roleInstructions).toMatch(/普通成员仅可进行只读查询/);
+  const minutes=page.getByLabel('最短时长');
+  await minutes.fill('1500');
+  await minutes.press('Enter');
+  await expect(page.getByRole('alert')).toContainText('1440');
+  await minutes.fill('8');
+  await minutes.press('Enter');
+  await expect.poll(async()=> (await (await page.request.get(base+'/api/state')).json()).config.desktopNotificationMinMinutes).toBe(8);
+  await page.reload();
+  await access.click();
+  await page.getByText('研发组',{exact:true}).click();
+  await expect(dialog.getByText('已启用', {exact:true})).toBeVisible();
+  await dialog.getByText('停用',{exact:true}).click();
+  await page.getByText('确认停用').click();
+  await expect(dialog.getByText('未启用',{exact:true})).toBeVisible();
+});
+
+test('record filters and detail use names, protect raw ids and collapse diagnostics',async({page})=>{
+  const at='2026-12-17T10:00:00Z';
+  const op={at,updatedAt:'2026-12-17T10:00:15Z',status:'completed',sender:'小陈',actorId:'ou_secret',chatId:'oc_example'};
+  await page.route('**/api/state',async route=>{
+    const response=await route.fetch();
+    const data=await response.json();
+    Object.assign(data.config, {appId:'cli_0123456789abcdef',hasSecret:true,enabled:true});
+    data.config.groups={oc_example:{alias:'测试群'}};
+    data.operations=[{...op,group:true,summary:'查订单',id:'om_one'},{...op,id:'om_two',group:false,status:'failed',actorId:'ou_test',sender:'小李',summary:'查库存'}];
+    await route.fulfill({response,json:data});
+  });
+  await page.route('**/api/records/detail',route=>route.fulfill({json:{id:'om_one',request:'请查询订单',result:'**订单已完成**\n\n[不安全链接](javascript:alert(1))\n\n![图片](https://example.com/tracker.png)',cwd:'test-dir'}}));
+  await page.goto('http://127.0.0.1:8796');
+  await expect(page.getByRole('heading',{name:'运行记录',exact:true})).toBeVisible();
+  await expect(page.getByText(/保留 30 天/)).toBeVisible();
+  await expect(page.getByText('查库存')).toBeVisible();
+  await page.keyboard.press('Control+k');
+  const search=page.getByRole('searchbox');
+  await expect(search).toBeFocused();
+  await search.fill('找不到');
+  await expect(page.getByText('没有符合条件的任务')).toBeVisible();
+  await page.getByText('清除搜索和筛选').click();
+  await search.fill('订单');
+  await expect(page.getByText('查库存')).toHaveCount(0);
+  await search.clear();
+  await page.getByLabel('任务来源').selectOption('oc_example');
+  await page.getByLabel('发起人',{exact:true}).selectOption('ou_secret');
+  await page.getByLabel('任务状态').selectOption('completed');
+  await expect(page.getByText('查库存')).toHaveCount(0);
+  await expect(page.getByText(/测试群 · 小陈/)).toBeVisible();
+  await page.getByText('查订单').click();
+  const detail=page.getByRole('dialog',{name:'任务详情'});
+  await expect(detail.locator('.markdown strong')).toHaveText('订单已完成');
+  await expect(detail.locator('.markdown a,.markdown img')).toHaveCount(0);
+  await expect(detail.getByRole('button',{name:'复制执行结果'})).toBeVisible();
+  await expect(page.getByText('ou_secret',{exact:true})).not.toBeVisible();
+  await expect(page.locator('.technical[open]')).toHaveCount(0);
+  await page.getByText('技术详情',{exact:true}).click();
+  await expect(page.getByText('oc_example',{exact:true})).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(detail).toHaveCount(0);
+  await expect(page.getByRole('button',{name:/查订单/})).toBeFocused();
+  await expect(page.getByLabel('任务来源')).toHaveValue('oc_example');
+  await expect(page.getByLabel('发起人',{exact:true})).toHaveValue('ou_secret');
+});
+
+test('private account menus transfer and clear admin without changing the notification recipient', async ({page})=>{
+  const config={
+    appId:'cli_0123456789abcdef',hasSecret:true,enabled:true,
+    allowedActors:['ou_one','ou_old','ou_new'],adminId:'ou_old',
+    actors:{ou_wait:{name:'小周'},ou_one:{name:'小李'},ou_old:{name:'小王'},ou_new:{name:'小林'}},
+    desktopNotificationTarget:{actorId:'ou_old',chatId:'oc_old',botAppId:'cli_0123456789abcdef'}
+  };
+  const state={
+    config,csrfToken:'test',service:{version:'test'},connection:{status:'connected'},codex:{available:true},
+    pendingActors:[{actorId:'ou_wait',chatId:'oc_wait',lastSeenAt:new Date().toISOString()}]
+  };
+  const writes:object[]=[];
+  await page.route('**/api/**',async route=>{
+    const path=new URL(route.request().url()).pathname;
+    if(path==='/api/config'){
+      const patch=route.request().postDataJSON();
+      writes.push(patch);
+      Object.assign(config,patch);
+      return route.fulfill({json:{config}});
+    }
+    return route.fulfill({json:path==='/api/state'?state:{}});
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:'访问管理',exact:true}).click();
+  await page.getByRole('button',{name:/私聊账号/}).click();
+  const rows=page.locator('.entry .list-row');
+  const button=(name:string)=>page.getByRole('button',{name,exact:true});
+  await expect(rows.locator('strong')).toHaveText(['小周','小王','小李','小林']);
+  await button('小周的更多操作').click();
+  await expect(button('设为管理员')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  const search=page.getByRole('searchbox');
+  await search.fill('小林');
+  await expect(rows).toHaveCount(1);
+  await button('小林的更多操作').click();
+  await button('设为管理员').click();
+  await expect(page.getByRole('dialog')).toContainText('小王');
+  await button('取消').click();
+  expect(writes).toEqual([]);
+  await button('小林的更多操作').click();
+  await button('设为管理员').click();
+  await button('确认设置').click();
+  await expect(rows.getByText('管理员',{exact:true})).toBeVisible();
+  await search.clear();
+  await expect(rows.locator('strong')).toHaveText(['小周','小林','小李','小王']);
+  await button('小林的更多操作').click();
+  await button('取消管理员').click();
+  await button('确认取消').click();
+  await expect(rows.getByText('管理员',{exact:true})).toHaveCount(0);
+  await expect(rows.filter({hasText:'小王'})).toContainText('默认通知接收人');
+  await expect(rows.filter({hasText:'小林'})).toContainText('已授权');
+  expect(writes).toEqual([{adminId:'ou_new'},{adminId:''}]);
+});

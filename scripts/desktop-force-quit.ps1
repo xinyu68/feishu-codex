@@ -6,7 +6,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 namespace FeishuForceExit {
-  public class Owner { public int pid; public string exe; public string startedAt; }
+  public class Owner { public int pid; public string exe; public string startedAt; public string role; }
   public class Result { public int requested; public int terminated; public int skipped; public List<string> warnings = new List<string>(); }
   public static class Native {
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
@@ -52,6 +52,8 @@ namespace FeishuForceExit {
           while(queue.Count>0){var parent=queue.Dequeue();List<int> list;if(!children.TryGetValue(parent.pid,out list))continue;
             foreach(int pid in list){if(pid==caller||pid==helper||held.ContainsKey(pid))continue;var child=Read(pid);if(child==null)continue;
               bool protect=child.created<parent.created||child.created>snapshotTime;foreach(var exe in protectedExecutables)if(EqualPath(child.exe,exe))protect=true;
+              // A Store desktop must be verified as its own root, even when launched by a managed task.
+              if(owner.role!="desktop" && System.Text.RegularExpressions.Regex.IsMatch(child.exe,@"(?i)[\\/]WindowsApps[\\/]OpenAI\.Codex_[^\\/]+[\\/]app[\\/](?:ChatGPT|Codex)\.exe$"))protect=true;
               if(protect){CloseHandle(child.handle);continue;}held[pid]=child;order.Add(child);queue.Enqueue(child);
             }
           }
@@ -69,7 +71,7 @@ namespace FeishuForceExit {
 }
 '@
 $inputData = [IO.File]::ReadAllText($InputFile) | ConvertFrom-Json
-$owners = @($inputData.roots | ForEach-Object { $owner = New-Object FeishuForceExit.Owner; $owner.pid = $_.pid; $owner.exe = $_.exe; $owner.startedAt = $_.startedAt; $owner })
+$owners = @($inputData.roots | ForEach-Object { $owner = New-Object FeishuForceExit.Owner; $owner.pid = $_.pid; $owner.exe = $_.exe; $owner.startedAt = $_.startedAt; $owner.role = $_.role; $owner })
 $summary = [FeishuForceExit.Native]::Stop([FeishuForceExit.Owner[]]$owners, [string[]]$inputData.preserveExecutables, [int]$inputData.callerPid, $PID, -not [bool]$inputData.rootOnly)
 $receipt = @{ schema = 1; operationId = $OperationId; success = $true; requested = $summary.requested; terminated = $summary.terminated; skipped = $summary.skipped; warnings = @($summary.warnings) } | ConvertTo-Json -Depth 5 -Compress
 [IO.File]::WriteAllText($ResultFile, $receipt, [Text.UTF8Encoding]::new($false))

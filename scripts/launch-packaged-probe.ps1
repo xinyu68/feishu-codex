@@ -122,7 +122,8 @@ try {
     $package = Get-AppxPackage -Name OpenAI.Codex | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
     if (-not $package) { throw '未找到已安装的商店版 Codex（OpenAI.Codex）。' }
     [xml]$manifest = Get-Content -LiteralPath (Join-Path $package.InstallLocation 'AppxManifest.xml') -Raw
-    $application = @($manifest.Package.Applications.Application | Where-Object { $_.Executable -match '(?i)(?:^|[\\/])ChatGPT\.exe$' })
+    # Skydive uses the same executable with uap10:Parameters="--open-skydive".
+    $application = @($manifest.Package.Applications.Application | Where-Object { $_.Executable -match '(?i)(?:^|[\\/])ChatGPT\.exe$' -and -not $_.Parameters })
     if ($application.Count -ne 1) { throw '无法从安装包清单中唯一确定 ChatGPT.exe 启动入口。' }
     $executable = Join-Path $package.InstallLocation ([string]$application[0].Executable)
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { throw '未找到 Codex 桌面的可执行文件。' }

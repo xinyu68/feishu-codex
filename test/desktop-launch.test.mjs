@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LaunchCoordinator, LaunchPreferences, validatePreferences } from '../desktop/launch-coordinator.mjs';
 import { changeLoginStartup, loginStartupEnabled } from '../desktop/login-startup.mjs';
+import { runPowerShell } from '../desktop/windows.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -313,4 +315,38 @@ test('automatic launch waits for update recovery without reporting an independen
   f.coordinator.update({ ...ready('independent', false), codexUpdate: { state: 'recovering' } });
   await drain(); assert.equal(f.calls(), 0); assert.notEqual(f.coordinator.getState().state, 'error');
   f.coordinator.update(ready('shared')); assert.equal(f.coordinator.getState().state, 'idle');
+});
+
+test('Store launchers select the desktop without activating a parameterized app or guessing between entries', { skip: process.platform !== 'win32' }, async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'feishu-package-entry-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(dir, 'app'));
+  await fs.writeFile(path.join(dir, 'app/ChatGPT.exe'), '');
+  const wrapper = path.join(dir, 'check.ps1'), report = path.join(dir, 'report.json');
+  // Stop at the activation boundary. The launchers record the selected ID or their validation error.
+  await fs.writeFile(wrapper, `param($Launcher, $ResultPath)
+$ErrorActionPreference = 'Stop'
+$env:TEMP = $PSScriptRoot
+function Get-CimInstance {}
+function Get-AppxPackage { @{ InstallLocation = $PSScriptRoot; Version = '1.0' } }
+function Invoke-CommandInDesktopPackage($AppId) { throw "selected $AppId" }
+$options = @{}
+if ($Launcher -like '*-probe.ps1') { $options.Mode = 'Shared' }
+& $Launcher -WsUrl 'ws://127.0.0.1:18791' -ResultPath $ResultPath @options
+exit $LASTEXITCODE
+`);
+  const app = id => `<Application Id="${id}" Executable="app/ChatGPT.exe"/>`;
+  const skydive = '<Application Id="Skydive" Executable="app/ChatGPT.exe" uap10:Parameters="--open-skydive"/>';
+  for (const [entries, expected] of [
+    [skydive + app('App'), 'selected App'], [app('Legacy'), 'selected Legacy'],
+    [skydive, '无法从安装包清单中唯一确定'], [app('App') + app('Other'), '无法从安装包清单中唯一确定'],
+  ]) {
+    await fs.writeFile(path.join(dir, 'AppxManifest.xml'), `<Package xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"><Applications>${entries}</Applications></Package>`);
+    for (const type of ['shared', 'probe']) {
+      await assert.rejects(runPowerShell(wrapper, [path.join(root, `scripts/launch-packaged-${type}.ps1`), report]));
+      const result = JSON.parse(await fs.readFile(report, 'utf8'));
+      assert.ok(result.error.startsWith(expected), `${type}: ${result.error}`);
+      await fs.unlink(report);
+    }
+  }
 });

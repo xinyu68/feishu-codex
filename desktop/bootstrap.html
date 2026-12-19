@@ -1,1 +1,67 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'"><title>Feishu Codex</title><link rel="stylesheet" href="bootstrap.css"></head><body><main><div class="brand"><img src="assets/icon.png" alt=""><span>Feishu Codex</span></div><div class="content"><div class="eyebrow">你的本地 AI 工作台</div><h1 id="title">正在连接工作空间</h1><p id="description" role="status">正在连接本机服务…</p><div class="steps"><div><span class="dot" id="runtimeDot"></span><span>Codex 服务</span><em id="runtimeLabel">等待连接</em></div><div><span class="dot" id="bridgeDot"></span><span>飞书连接</span><em id="bridgeLabel">等待连接</em></div></div><div class="desktop-guidance" id="desktopGuidance" hidden><strong id="desktopTitle"></strong><p id="desktopDescription"></p><div class="actions"><button id="switch" hidden>连接飞书</button><button id="openCodex" hidden>重试打开 Codex</button></div></div><div class="actions"><button id="fresh" hidden>开始设置</button><button id="restore" hidden>恢复连接</button><button id="retry" class="secondary" hidden>重试连接</button><button id="logs" class="ghost">查看日志</button></div><p class="error" id="error" role="alert"></p></div><footer>默认同时打开 Codex；也可关闭自动打开，飞书仍可使用。关闭窗口后应用留在托盘。</footer></main><script src="bootstrap.js"></script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'">
+  <title>Feishu Codex</title>
+  <link rel="stylesheet" href="bootstrap.css">
+</head>
+<body>
+  <main>
+    <div class="identity" aria-hidden="true">
+      <svg class="signal" viewBox="0 0 1440 360" preserveAspectRatio="none" fill="none">
+        <defs>
+          <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="0" x2="1440">
+            <stop stop-color="#18bcbc"/>
+            <stop offset=".22" stop-color="#398aff"/>
+            <stop offset=".4" stop-color="#5678ff" stop-opacity=".45"/>
+            <stop offset=".475" stop-color="#5678ff" stop-opacity="0"/>
+            <stop offset=".525" stop-color="#5678ff" stop-opacity="0"/>
+            <stop offset=".6" stop-color="#5678ff" stop-opacity=".45"/>
+            <stop offset=".8" stop-color="#486dff"/>
+            <stop offset="1" stop-color="#9575f9"/>
+          </linearGradient>
+        </defs>
+        <g id="strands" stroke="url(#ink)"></g>
+      </svg>
+      <img src="assets/icon.png" alt="" draggable="false" width="96" height="96">
+    </div>
+    <section aria-labelledby="title">
+      <h1 class="brand" id="title">Feishu Codex</h1>
+      <div role="status" aria-atomic="true">
+        <p id="description">正在连接本机服务…</p>
+        <p id="desktopDescription" hidden></p>
+      </div>
+      <div class="progress" id="progress" aria-hidden="true"></div>
+      <p id="error" role="alert"></p>
+      <p id="warning"></p>
+      <div class="actions">
+        <button id="fresh" hidden><span id="freshLabel">开始设置</span><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></button>
+        <button id="restore" hidden>恢复连接</button>
+        <button id="retry" hidden><svg viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2.1 7"/></svg>重试连接</button>
+        <button id="switch" hidden>连接飞书</button>
+        <button id="openCodex" hidden>重试打开 Codex</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span id="version"></span>
+    <button id="details" popovertarget="services" hidden>
+      <svg viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>启动详情
+    </button>
+    <button id="logs">
+      <svg viewBox="0 0 24 24"><path d="M2 18V6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v2M2 18l3-7h17l-3 8a2 2 0 0 1-2 1H4a2 2 0 0 1-2-2Z"/></svg>查看日志
+    </button>
+    <div id="services" popover>
+      <dl>
+        <div><dt>Codex 服务</dt><dd id="runtimeLabel"></dd></div>
+        <div><dt>本机消息服务</dt><dd id="bridgeLabel"></dd></div>
+        <div><dt>桌面工具</dt><dd id="relayLabel"></dd></div>
+      </dl>
+    </div>
+  </footer>
+  <script src="bootstrap.js"></script>
+</body>
+</html>

@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import { EventEmitter } from 'node:events';
 import { startHost } from '../desktop/host.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -60,4 +61,68 @@ test('confirmed exit does not consult failing inspections or let a cleanup helpe
     assert.ok(path.basename(resolved).startsWith('feishu-exit-recovery-'));
     await fs.rm(resolved, { recursive: true, force: true });
   }
+});
+
+test('a cold start retires old process records immediately but backs off after a new child exits', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'feishu-cold-start-'));
+  const dataDir = path.join(root, 'data'), directory = path.join(dataDir, 'desktop');
+  const port = await freePort(), bridgePort = await freePort(), runtimePort = await freePort();
+  const names = ['relay', 'runtime', 'bridge'];
+  const startedAt = new Date().toISOString();
+  const processes = [
+    { pid: process.pid, exe: process.execPath, startedAt },
+    { pid: 910000, exe: path.join(root, 'unrelated.exe'), startedAt },
+  ];
+  let host;
+  t.after(async () => {
+    if (host) {
+      await new Promise(resolve => { host.server.close(resolve); host.server.closeAllConnections(); });
+      await host.whenIdle();
+    }
+    assert.equal(path.dirname(root), os.tmpdir());
+    assert.ok(path.basename(root).startsWith('feishu-cold-start-'));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(path.join(directory, 'deployment.json'), JSON.stringify({ state: 'active', productRoot: root }));
+  for (const [i, name] of names.entries()) {
+    await fs.writeFile(path.join(directory, name + '-identity.json'), JSON.stringify({
+      pid: 910000 + i, exe: process.execPath, startedAt: '2020-01-01T00:00:00.000Z',
+    }));
+  }
+  const children = [];
+  host = await startHost({ root, dataDir, codexHome: path.join(root, 'codex'), port, bridgePort, pollMs: 60_000,
+    wsUrl: 'ws://127.0.0.1:' + runtimePort,
+    prepareRuntime: async () => ({ exe: process.execPath }),
+    inspector: async () => ({ processes: [...processes], desktopRoots: [], connections: [], unknownDesktop: false }),
+    spawnProcess(exe, args) {
+      const pid = 920000 + children.length;
+      const child = Object.assign(new EventEmitter(), { pid, exitCode: null, signalCode: null });
+      children.push(child);
+      processes.push({ pid, parentPid: process.pid, exe, startedAt, commandLine: '"' + args[0] + '"' });
+      queueMicrotask(() => child.emit('spawn'));
+      return child;
+    },
+  });
+  await host.whenIdle();
+  const url = 'http://127.0.0.1:' + port;
+  const first = await (await fetch(url + '/status')).json();
+  assert.deepEqual(names.map(n => first[n].state), ['starting', 'starting', 'starting']);
+  assert.deepEqual(names.map(n => first[n].failures), [0, 0, 0]);
+  assert.equal(children.length, 3);
+
+  // Drop only the newly created processes from the next Windows inspection.
+  for (const child of children) child.exitCode = 1;
+  processes.splice(2);
+  const control = JSON.parse(await fs.readFile(path.join(directory, 'host-control.json'), 'utf8'));
+  const retry = async () => (await fetch(url + '/control', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Host-Token': control.token }, body: '{"action":"retry"}',
+  })).json();
+  const next = await retry();
+  assert.deepEqual(names.map(n => next[n].state), ['backoff', 'backoff', 'backoff']);
+  assert.deepEqual(names.map(n => next[n].failures), [1, 1, 1]);
+  assert.equal(children.length, 3);
+  const restarted = await retry();
+  assert.deepEqual(names.map(n => restarted[n].state), ['starting', 'starting', 'starting']);
+  assert.equal(children.length, 6);
 });

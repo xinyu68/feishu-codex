@@ -1,36 +1,36 @@
+import { migrate } from './migration.js';
+import { effectiveInstructions, INSTRUCTION_DEFAULTS } from './channel-context.js';
+import { writeJson } from './atomic-json.js';
+import type { ActorProfile, GroupInfo, GroupSettings, SavedResult } from './types.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import type { ArtifactDelivery, BotProfile, BridgeConfig, ChatMessage, CompletionNotification, Conversation, DesktopNotificationTargetOption, GroupContextBoundary, GroupMessage, InboundMessage, LogEntry, Operation } from './types.js';
+import type { ArtifactDelivery, BotProfile, BridgeConfig, ChatMessage, CompletionNotification, Conversation, DesktopNotificationTargetOption, LogEntry, Operation } from './types.js';
 import { conversationKey, DEFAULT_BOT_ID, parseRoute } from './routing.js';
-import { normalizeGroupWorkspace, planGroupContext, type GroupContextPlan } from './group-context.js';
 import type { MessageDelivery } from './message-request.js';
 import type { ConnectionIncident } from './connection-alerts.js';
 
 type PendingActor = { actorId: string; chatId: string; botId?: string; lastSeenAt: string };
 type PendingGroup = { botId: string; chatId: string; actorId: string; lastSeenAt: string; title?: string };
-type BotIdentity = { appId: string; openId: string; name: string };
-type GroupActorIdentity = {
-  botId: string; appId: string; actorId: string; tenantKey?: string; unionId?: string; userId?: string;
-  messageIds: string[]; updatedAt: string;
-};
 type SavedState = {
   connectionIncident?: ConnectionIncident;
+  groupsSyncedAt?: string;
+  departedGroupNames?: Record<string, string>;
+  groupEventTimes?: Record<string, number>;
   version: 1; conversations: Record<string, Conversation>; history: Record<string, ChatMessage[]>;
   pendingActors: PendingActor[]; seen: Record<string, number>; logs: LogEntry[];
   totalTurns: number; dailyMessages: Record<string, number>;
   operations: Record<string, Operation>; deliveries: Record<string, { status: 'sending' | 'sent' | 'uncertain'; at: string }>;
   completedTurns: Record<string, string>;
-  groupContextReceipts: Record<string, { seen: Record<string, number>; updatedAt: string }>;
-  groupMessageSequence: number;
+  expiredTaskKeys: Record<string, true>;
   notifications: Record<string, CompletionNotification>;
   artifacts: Record<string, ArtifactDelivery>;
   messageSends: Record<string, MessageDelivery>;
-  pendingGroups: PendingGroup[]; groupMessages: Record<string, GroupMessage[]>; groupProjects: Record<string, string>;
-  botIdentities: Record<string, BotIdentity>; groupActorIdentities: Record<string, GroupActorIdentity[]>;
-  consultationSessions: Record<string, { threadId: string; updatedAt: string }>;
-  threadBindings: Record<string, { chatId: string; actorId: string; cwd: string; chatType: 'p2p' | 'group'; roleManaged?: boolean; roleInstructions?: string; groupHandoffPolicyVersion?: number; title?: string; preview?: string; updatedAt?: string; groupContextBoundary?: GroupContextBoundary; consultationIdentity?: string }>;
+  pendingGroups: PendingGroup[];
+  excludedThreads: string[];
+  results: Record<string, SavedResult>;
+  threadBindings: Record<string, { chatId: string; actorId: string; cwd: string; chatType: 'p2p' | 'group'; roleManaged?: boolean; roleInstructions?: string; title?: string; preview?: string; updatedAt?: string }>;
 };
 
 export function defaultDataDir(): string {
@@ -39,30 +39,56 @@ export function defaultDataDir(): string {
 
 export class Store {
   private listeners = new Set<() => void>();
-  private consultationThreadIds = new Set<string>();
+  choices: ReturnType<typeof migrate> = [];
   readonly dir: string;
-  config: BridgeConfig;
-  state: SavedState;
+  config!: BridgeConfig;
+  state!: SavedState;
   constructor(dir = defaultDataDir()) {
     this.dir = path.resolve(dir);
     fs.mkdirSync(this.dir, { recursive: true });
-    this.config = readJson(path.join(dir, 'config.json'), {
+    this.load();
+  }
+  load(choice?: string) {
+    const dir = this.dir;
+    this.choices = migrate(dir, choice);
+    const source = this.choices.length ? path.join(dir, '.unconfigured') : dir;
+    this.config = readJson(path.join(source, 'config.json'), {
       appId: '', appSecret: '', enabled: false, allowedActors: [],
       defaultWorkspace: process.cwd(), model: '', effort: '', progress: true, autoNotifyDesktop: true,
-      desktopNotificationMode: 'long', desktopNotificationMinMinutes: 1, includeGroupContext: true, privateRoleInstructions: '',
+      desktopNotificationMode: 'long', desktopNotificationMinMinutes: 1, schema: 2, groups: {}, allowedGroups: [], privateRoleInstructions: '',
       notifyDesktopRequests: true, notifyConnectionIssues: true
     } satisfies BridgeConfig);
-    this.state = readJson(path.join(dir, 'state.json'), {
+    // A legacy group persona did not include member rules. Keep it alongside
+    // the new defaults until the owner edits the combined group instructions.
+    if (this.config.commonInstructions === undefined) {
+      this.config.commonInstructions = '';
+      if (this.config.roleInstructions?.trim()) {
+        this.config.roleInstructions = this.config.roleInstructions.trim() + '\n' + INSTRUCTION_DEFAULTS.roleInstructions;
+      }
+    }
+    this.state = readJson(path.join(source, 'state.json'), {
       version: 1, conversations: {}, history: {}, pendingActors: [], seen: {},
-      logs: [], totalTurns: 0, dailyMessages: {}, operations: {}, deliveries: {}, completedTurns: {}, notifications: {}, artifacts: {}, messageSends: {},
-      pendingGroups: [], groupMessages: {}, groupProjects: {}, threadBindings: {}, botIdentities: {}, groupActorIdentities: {}, consultationSessions: {}, groupContextReceipts: {}, groupMessageSequence: 0
+      logs: [], totalTurns: 0, dailyMessages: {}, operations: {}, deliveries: {}, completedTurns: {}, expiredTaskKeys: {}, notifications: {}, artifacts: {}, messageSends: {},
+      pendingGroups: [], threadBindings: {}, results: {}, excludedThreads: []
     } satisfies SavedState);
-    // Legacy entries have no sequence. Never reuse an order already persisted in the journal.
-    this.state.groupMessageSequence = Object.values(this.state.groupMessages).reduce((maximum, entries) =>
-      entries.reduce((current, item) => Math.max(current, item.sequence ?? 0), maximum), this.state.groupMessageSequence);
+    // Retire only the automatic background cache. Task IDs, results and
+    // conversation bindings are still needed for deduplication and replies.
+    if ('groupMessages' in this.state || 'groupContextReceipts' in this.state || 'groupMessageSequence' in this.state) {
+      for (const key of ['groupMessages', 'groupContextReceipts', 'groupMessageSequence']) Reflect.deleteProperty(this.state, key);
+      for (const c of Object.values(this.state.conversations)) Reflect.deleteProperty(c, 'groupContextBoundary');
+      for (const binding of Object.values(this.state.threadBindings)) Reflect.deleteProperty(binding, 'groupContextBoundary');
+      for (const op of Object.values(this.state.operations)) Reflect.deleteProperty(op, 'groupContext');
+      this.atomicWrite('state.json', this.state);
+    }
+    for (const c of Object.values(this.state.conversations)) {
+      if (c.chatType !== 'group') continue;
+      if (!c.threadId) c.cwd = this.groupWorkspace(c.chatId);
+      else if (!c.threadCreatedAt) {
+        c.threadCreatedAt = Object.values(this.state.operations).find(op => op.chatId === c.chatId && op.threadId === c.threadId)?.at;
+      }
+    }
     for (const conversation of Object.values(this.state.conversations)) {
       conversation.revision ??= 0;
-      if (conversation.threadId) conversation.consultationIdentity ??= this.state.threadBindings[conversation.threadId]?.consultationIdentity ?? conversation.threadId;
     }
     // A process restart cannot prove whether an in-flight mutation reached Codex.
     // Keep its message identity permanently claimed; recovery only reads history.
@@ -75,38 +101,44 @@ export class Store {
     this.state.artifacts ??= {};
     this.state.messageSends ??= {};
     for (const delivery of Object.values(this.state.messageSends)) if (delivery.status === 'sending') delivery.status = 'uncertain';
-    this.state.consultationSessions ??= {};
-    this.consultationThreadIds = new Set(Object.values(this.state.consultationSessions).map(item => item.threadId));
     for (const artifact of Object.values(this.state.artifacts)) if (artifact.status === 'sending') artifact.status = 'uncertain';
     if (this.initializeNotificationTarget()) this.atomicWrite('config.json', this.config);
+    this.pruneTaskRecords();
   }
   saveConfig(patch: Partial<BridgeConfig>): void {
-    const previousApps = new Map(this.bots().map(bot => [bot.id, bot.appId]));
-    this.config = { ...this.config, ...patch };
-    let identitiesChanged = false;
-    for (const [botId, appId] of previousApps) if (this.bot(botId)?.appId !== appId) identitiesChanged = this.clearBotIdentities(botId) || identitiesChanged;
-    this.initializeNotificationTarget();
-    this.atomicWrite('config.json', this.config);
-    if (identitiesChanged) this.atomicWrite('state.json', this.state);
+    if (this.choices.length) throw new Error('请先选择要保留的机器人');
+    const next: BridgeConfig = { ...this.config, ...patch, schema: 2 };
+    if (patch.allowedGroups && !patch.groups) {
+      next.groups = { ...next.groups };
+      for (const id of new Set([...(this.config.allowedGroups ?? []), ...patch.allowedGroups])) {
+        const enabled = patch.allowedGroups.includes(id);
+        next.groups[id] = { ...next.groups[id], mode: enabled ? 'all' : 'off',
+          enabledAt: enabled ? next.groups[id]?.enabledAt ?? Date.now() : undefined };
+      }
+    }
+    if (!next.allowedActors.includes(next.adminId ?? '')) delete next.adminId;
+    this.initializeNotificationTarget(next);
+    this.atomicWrite('config.json', next);
+    this.config = next;
+    if (patch.groupWorkspace || patch.defaultWorkspace) {
+      for (const c of Object.values(this.state.conversations)) {
+        if (!c.threadId && c.chatType === 'group') c.cwd = this.groupWorkspace(c.chatId);
+      }
+    }
     this.emit();
   }
   save(): void {
+    if (this.choices.length) return;
     this.atomicWrite('state.json', this.state);
     if (this.initializeNotificationTarget()) this.atomicWrite('config.json', this.config);
     this.emit();
   }
-  consultationSession(key: string): string | undefined { return this.state.consultationSessions[key]?.threadId; }
-  isConsultationThread(threadId: string): boolean { return this.consultationThreadIds.has(threadId); }
-  rememberConsultationSession(key: string, threadId: string): void {
-    this.state.consultationSessions[key] = { threadId, updatedAt: new Date().toISOString() };
-    this.consultationThreadIds.add(threadId);
-    this.save();
-  }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   private emit(): void { for (const listener of this.listeners) { try { listener(); } catch { /* Persistence must not depend on a UI subscriber. */ } } }
   publicConfig() {
-    const { appSecret, bots: _bots, ...safe } = this.config;
-    return { ...safe, hasSecret: Boolean(appSecret) };
+    const { appSecret, ...safe } = this.config;
+    return { ...safe, ...effectiveInstructions(safe), instructionDefaults: INSTRUCTION_DEFAULTS,
+      hasSecret: Boolean(appSecret), departedGroupNames: this.state.departedGroupNames };
   }
   conversation(chatId: string, actorId = '', cwd = this.config.defaultWorkspace, chatType?: 'p2p' | 'group'): Conversation {
     const route = parseRoute(chatId);
@@ -114,7 +146,7 @@ export class Store {
     let conversation = this.state.conversations[chatId];
     if (!conversation) {
       conversation = {
-        chatId, actorId, cwd: group ? this.state.groupProjects[route.id] ?? cwd : cwd, title: '新会话', revision: 0,
+        chatId, actorId, cwd: group ? this.groupWorkspace(route.id) : cwd, title: '新会话', revision: 0,
         botId: route.botId, rawChatId: route.id, chatType: group ? 'group' : 'p2p',
         updatedAt: new Date().toISOString(), preview: ''
       };
@@ -138,7 +170,7 @@ export class Store {
       conversation.updatedAt = new Date().toISOString();
       if (role === 'user') {
         conversation.preview = text.slice(0, 140);
-        if (!conversation.threadId && firstUserMessage) conversation.title = Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, 80).join('') || '新会话';
+        if (conversation.chatType !== 'group' && !conversation.threadId && firstUserMessage) conversation.title = Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, 80).join('') || '新会话';
       }
       const binding = conversation.threadId ? this.state.threadBindings[conversation.threadId] : undefined;
       if (binding) Object.assign(binding, { title: conversation.title, preview: conversation.preview, updatedAt: conversation.updatedAt });
@@ -153,7 +185,7 @@ export class Store {
     for (const day of days.slice(0, -30)) delete this.state.dailyMessages[day];
   }
   claim(id: string): boolean {
-    if (this.state.operations[id]) return false;
+    if (this.state.operations[id] || this.state.expiredTaskKeys[taskKey(id)]) return false;
     const now = Date.now();
     if (this.state.seen[id] && now - this.state.seen[id] < 24 * 60 * 60_000) return false;
     this.state.seen[id] = now;
@@ -165,8 +197,7 @@ export class Store {
   operation(id: string, patch: Partial<Operation>): void {
     const existing = this.state.operations[id];
     const at = new Date().toISOString();
-    const operation = this.state.operations[id] = { ...existing, ...patch, id, at: existing?.at ?? at, updatedAt: at } as Operation;
-    if (operation.status === 'submitted' || operation.status === 'completed') this.mergeGroupContextReceipt(operation);
+    this.state.operations[id] = { ...existing, ...patch, id, at: existing?.at ?? at, updatedAt: at } as Operation;
     this.save();
   }
   claimDelivery(key: string): boolean {
@@ -210,19 +241,24 @@ export class Store {
     this.save();
     return notify;
   }
-  authorize(actorId: string, allow: boolean, botId = DEFAULT_BOT_ID): void {
+  authorize(actorId: string, allow: boolean, botId = DEFAULT_BOT_ID, setup = false): void {
     const bot = this.bot(botId);
     if (!bot) throw new Error('机器人不存在');
     const allowedActors = bot.allowedActors.filter((id) => id !== actorId);
     if (allow) allowedActors.push(actorId);
-    this.saveBot(botId, { allowedActors });
+    const pending = this.state.pendingActors.find(a => a.actorId === actorId && (a.botId ?? DEFAULT_BOT_ID) === botId);
+    this.saveConfig({ allowedActors, ...(setup && allow ? { adminId: actorId } : {}) });
+    if (allow && pending && /^oc_[\w-]+$/.test(pending.chatId) && !this.isGroup(pending.chatId)) {
+      this.conversation(pending.chatId, actorId, undefined, 'p2p');
+      if (setup) this.saveConfig({ desktopNotificationTarget: { actorId, chatId: pending.chatId, botAppId: bot.appId } });
+    }
     this.state.pendingActors = this.state.pendingActors.filter((actor) => actor.actorId !== actorId || (actor.botId ?? DEFAULT_BOT_ID) !== botId);
     this.save();
     this.log('info', `${allow ? '已授权' : '已撤销授权'} ${actorId}`);
   }
   log(level: LogEntry['level'], text: string): void {
     let safe = text;
-    for (const bot of this.bots()) if (bot.appSecret) safe = safe.split(bot.appSecret).join('[已隐藏]');
+    if (this.config.appSecret) safe = safe.split(this.config.appSecret).join('[已隐藏]');
     safe = safe.replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[已隐藏]');
     this.state.logs.unshift({ id: crypto.randomUUID(), at: new Date().toISOString(), level, text: safe.slice(0, 1500) });
     this.state.logs = this.state.logs.slice(0, 200);
@@ -230,316 +266,221 @@ export class Store {
     process.stdout.write(`[${new Date().toISOString()}] [${level}] ${safe.slice(0, 1500)}\n`);
   }
   private atomicWrite(name: string, value: unknown): void {
-    const target = path.join(this.dir, name);
-    const temporary = `${target}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(temporary, target);
+    writeJson(path.join(this.dir, name), value);
   }
 
-  bots(config = this.config): BotProfile[] {
-    return [...(config.defaultBotRemoved ? [] : [{ id: DEFAULT_BOT_ID, name: config.botName || 'Codex', appId: config.appId, appSecret: config.appSecret,
-      enabled: config.enabled, allowedActors: config.allowedActors, allowedGroups: config.allowedGroups ?? [],
-      roleInstructions: config.roleInstructions ?? '', privateRoleInstructions: config.privateRoleInstructions ?? '', model: config.model, effort: config.effort,
-      engine: config.engine ?? 'codex',
-      includeGroupContext: config.includeGroupContext ?? true } satisfies BotProfile]),
-      ...(config.bots ?? []).map(bot => ({ ...bot, engine: bot.engine ?? 'codex', privateRoleInstructions: bot.privateRoleInstructions ?? '', includeGroupContext: bot.includeGroupContext ?? true }))];
+  bot(id = DEFAULT_BOT_ID, config = this.config): BotProfile | undefined {
+    if (id !== DEFAULT_BOT_ID) return;
+    return { id, name: config.botName || 'Codex', appId: config.appId, appSecret: config.appSecret, enabled: config.enabled,
+      allowedActors: config.allowedActors, allowedGroups: config.allowedGroups ?? [], roleInstructions: config.roleInstructions ?? '',
+      privateRoleInstructions: config.privateRoleInstructions, model: config.model, effort: config.effort };
   }
-  bot(id = DEFAULT_BOT_ID): BotProfile | undefined { return this.bots().find(bot => bot.id === id); }
-  botForChat(chatId: string): BotProfile | undefined { return this.bot(parseRoute(chatId).botId); }
-  publicBots() { return this.bots().map(({ appSecret, ...bot }) => ({ ...bot, hasSecret: Boolean(appSecret) })); }
-  saveBot(id: string, patch: Partial<BotProfile>): void {
-    if (id === DEFAULT_BOT_ID && this.config.defaultBotRemoved) throw new Error('这个机器人已移除，请重新添加机器人');
-    const previous = this.bot(id);
-    if (previous && patch.engine !== undefined && patch.engine !== (previous.engine ?? 'codex')) {
-      throw new Error('机器人创建后不能更换处理对话的 AI，请删除后重新添加。');
-    }
-    const next: BotProfile = { name: 'Codex', appId: '', appSecret: '', enabled: false, allowedActors: [], allowedGroups: [],
-      roleInstructions: '', privateRoleInstructions: '', model: '', effort: '', ...previous, ...patch, id };
-    next.includeGroupContext ??= true;
-    next.privateRoleInstructions ??= '';
-    if (next.engine !== undefined && next.engine !== 'codex' && next.engine !== 'hermes') throw new Error('不支持的机器人执行端');
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new Error('无效的机器人编号');
-    if (next.appId && this.bots().some(bot => bot.id !== id && bot.appId === next.appId)) throw new Error('这个飞书应用已经配置过，每个应用只能连接一次');
-    if (id === DEFAULT_BOT_ID) {
-      this.saveConfig({ botName: next.name, appId: next.appId, appSecret: next.appSecret, enabled: next.enabled,
-        allowedActors: next.allowedActors, allowedGroups: next.allowedGroups, roleInstructions: next.roleInstructions, privateRoleInstructions: next.privateRoleInstructions, model: next.model, effort: next.effort,
-        includeGroupContext: next.includeGroupContext, engine: next.engine });
-    } else this.saveConfig({ bots: [...(this.config.bots ?? []).filter(bot => bot.id !== id), next] });
+  botForChat(chatId: string) { return this.bot(parseRoute(chatId).botId); }
+  saveBot(id: string, patch: Partial<BotProfile>) {
+    if (id !== DEFAULT_BOT_ID) throw new Error('机器人不存在');
+    const { name, id: _id, ...changes } = patch;
+    this.saveConfig({ ...changes, ...(name && { botName: name }) });
   }
-  removeBot(id: string): void {
-    if (!this.bot(id)) throw new Error('机器人不存在');
-    const belongs = (chatId: string) => chatId !== 'local-preview' && parseRoute(chatId).botId === id;
-    this.clearBotIdentities(id);
-    for (const chatId of Object.keys(this.state.conversations)) if (belongs(chatId)) {
-      delete this.state.conversations[chatId]; delete this.state.history[chatId];
-    }
-    for (const [threadId, binding] of Object.entries(this.state.threadBindings)) if (belongs(binding.chatId)) delete this.state.threadBindings[threadId];
-    for (const key of Object.keys(this.state.groupContextReceipts)) {
-      try { if (JSON.parse(key)[0] === id) delete this.state.groupContextReceipts[key]; } catch { /* Keep legacy receipt keys. */ }
-    }
-    this.state.pendingActors = this.state.pendingActors.filter(actor => (actor.botId ?? DEFAULT_BOT_ID) !== id);
-    this.state.pendingGroups = this.state.pendingGroups.filter(group => group.botId !== id);
-    for (const notification of Object.values(this.state.notifications)) if (belongs(notification.chatId) && notification.status === 'registered') notification.status = 'cancelled';
-    for (const artifact of Object.values(this.state.artifacts)) if (belongs(artifact.chatId) && artifact.status === 'registered') artifact.status = 'failed';
-    // Retain native agent sessions, completed operations and public group history.
-    // Other robots can still reference the same public discussion after removal.
-    const patch: Partial<BridgeConfig> = { bots: (this.config.bots ?? []).filter(bot => bot.id !== id) };
-    if (id === DEFAULT_BOT_ID) Object.assign(patch, { defaultBotRemoved: true, appId: '', appSecret: '', enabled: false,
-      botName: '', allowedActors: [], allowedGroups: [], roleInstructions: '', privateRoleInstructions: '', engine: 'codex' });
-    if (this.config.desktopNotificationTarget && belongs(this.config.desktopNotificationTarget.chatId)) patch.desktopNotificationTarget = null;
-    if (this.config.hermesNotificationTarget && belongs(this.config.hermesNotificationTarget.chatId)) patch.hermesNotificationTarget = null;
-    this.saveConfig(patch);
-    this.save();
-  }
-  resetBotBindings(botId: string, options: { preserveCurrentBotIdentity?: boolean } = {}): void {
-    // Credential activation has already identified the new app. Clear old
-    // conversations and actor evidence without discarding that verified identity.
-    const identity = options.preserveCurrentBotIdentity ? this.botIdentity(botId) : undefined;
-    this.clearBotIdentities(botId);
-    if (identity) this.state.botIdentities[botId] = identity;
-    for (const [key] of Object.entries(this.state.conversations)) if (key !== 'local-preview' && parseRoute(key).botId === botId) {
-      delete this.state.conversations[key]; delete this.state.history[key];
-    }
-    this.state.pendingActors = this.state.pendingActors.filter(item => (item.botId ?? DEFAULT_BOT_ID) !== botId);
-    this.state.pendingGroups = this.state.pendingGroups.filter(item => item.botId !== botId);
-    for (const key of Object.keys(this.state.groupMessages)) {
-      if (this.state.groupMessages[key]!.some(item => item.botId === botId)) delete this.state.groupMessages[key];
-    }
-    for (const notification of Object.values(this.state.notifications)) if (parseRoute(notification.chatId).botId === botId && notification.status === 'registered') notification.status = 'cancelled';
-    for (const artifact of Object.values(this.state.artifacts)) if (parseRoute(artifact.chatId).botId === botId && artifact.status === 'registered') artifact.status = 'failed';
+  resetBotBindings() {
+    this.state.excludedThreads.push(...Object.keys(this.state.threadBindings));
+    this.state.expiredTaskKeys = {};
+    for (const key of ['conversations','history','results','threadBindings','notifications','artifacts','operations','messageSends'] as const) this.state[key] = {};
+    this.state.pendingGroups = []; this.state.pendingActors = [];
+    delete this.state.departedGroupNames;
+    delete this.state.groupEventTimes;
+    delete this.state.groupsSyncedAt;
+    this.saveConfig({ groups: {}, actors: {}, adminId: undefined, allowedGroups: [], allowedActors: [], desktopNotificationTarget: undefined });
     this.save();
   }
   rememberThread(conversation: Conversation, roleInstructions?: string): void {
     if (!conversation.threadId) return;
+    if (conversation.chatType === 'group' && (this.state.departedGroupNames?.[conversation.chatId]
+      || (conversation.revision ?? 0) < (this.state.conversations[conversation.chatId]?.groupStartRevision ?? 0))) {
+      if (!this.isExcludedThread(conversation.threadId)) this.state.excludedThreads.push(conversation.threadId);
+      return;
+    }
     const previous = this.state.threadBindings[conversation.threadId];
-    conversation.consultationIdentity ??= previous?.consultationIdentity ?? conversation.threadId;
-    const current = this.state.conversations[conversation.chatId];
-    if (current?.threadId === conversation.threadId && current.cwd === conversation.cwd
-      && current.revision === conversation.revision) current.consultationIdentity ??= conversation.consultationIdentity;
     this.state.threadBindings[conversation.threadId] = { chatId: conversation.chatId, actorId: conversation.actorId, cwd: conversation.cwd,
       chatType: this.isGroup(conversation.chatId) ? 'group' : 'p2p',
       title: conversation.title, preview: conversation.preview, updatedAt: conversation.updatedAt,
-      consultationIdentity: conversation.consultationIdentity,
       // An existing snapshot also pins the absence of a role, including native threads.
       roleManaged: previous ? previous.roleManaged : roleInstructions !== undefined,
       roleInstructions: previous ? previous.roleInstructions : roleInstructions,
-      groupContextBoundary: previous ? previous.groupContextBoundary : conversation.groupContextBoundary,
-      ...(previous?.groupHandoffPolicyVersion !== undefined ? { groupHandoffPolicyVersion: previous.groupHandoffPolicyVersion } : {}) };
+    };
+  }
+  groupName(id: string) {
+    const g = this.config.groups?.[id];
+    return g?.alias || g?.name || this.state.departedGroupNames?.[id] || '群聊 · ' + id.slice(-6);
+  }
+  groupWorkspace(id: string) {
+    const current = this.state.conversations[id];
+    return current?.threadId ? current.cwd : this.config.groupWorkspace || this.config.defaultWorkspace;
+  }
+  updateActor(id: string, patch: ActorProfile) {
+    if (!/^ou_[\w-]+$/.test(id)) return;
+    const actors = this.config.actors ?? {};
+    this.saveConfig({ actors: { ...actors, [id]: { ...actors[id], ...patch } } });
+  }
+  actorName(id: string, sender?: string) {
+    const profile = this.config.actors?.[id];
+    return profile?.alias || profile?.name || sender || profile?.sender || '用户 · ' + id.slice(-6);
+  }
+  updateGroup(id: string, patch: Partial<GroupSettings>) {
+    const previous = this.config.groups?.[id];
+    const mode = previous?.mode ?? 'off';
+    this.saveConfig({ groups: { ...this.config.groups, [id]: { mode, ...previous, ...patch } } });
+  }
+  knownGroups() {
+    return new Set([...Object.keys(this.config.groups ?? {}), ...(this.config.allowedGroups ?? []),
+      ...this.state.pendingGroups.map(g => g.chatId)]);
+  }
+  applyGroupChanges(items: GroupInfo[], removed: Set<string>, fullSync = false, joinedAt?: number) {
+    const known = this.knownGroups();
+    const groups = { ...this.config.groups };
+    const changed: string[] = [];
+    let added = 0, updated = 0;
+    for (const { chatId, name, avatar } of items) {
+      const old = groups[chatId];
+      const next: GroupSettings = {
+        mode: 'off', ...old, name: name?.trim().slice(0, 100) || old?.name,
+        avatar: avatar?.startsWith('https://') ? avatar : old?.avatar, refreshedAt: Date.now(),
+        ...(joinedAt && { joinedAt }),
+      };
+      // Feishu rotates the numbered CDN host even if the avatar hasn't changed.
+      const shard = /^https:\/\/s\d+-imfile\./;
+      if (old?.avatar && next.avatar?.replace(shard, '') === old.avatar.replace(shard, '')) next.avatar = old.avatar;
+      if (!known.has(chatId)) added++;
+      else if (next.name !== old?.name || next.avatar !== old?.avatar) updated++;
+      if (next.name !== old?.name) changed.push(chatId);
+      groups[chatId] = next;
+    }
+    const departed = { ...this.state.departedGroupNames };
+    for (const { chatId } of items) delete departed[chatId];
+    for (const id of removed) {
+      departed[id] = this.groupName(id);
+      delete groups[id];
+    }
+    // Revoke access before detaching threads, so active work and approvals stop immediately.
+    if (items.length || removed.size) this.saveConfig({
+      groups, allowedGroups: (this.config.allowedGroups ?? []).filter(id => !removed.has(id)),
+    });
+    this.state.departedGroupNames = departed;
+    if (removed.size) {
+      this.state.pendingGroups = this.state.pendingGroups.filter(g => !removed.has(g.chatId));
+      for (const id of removed) {
+        const c = this.state.conversations[id];
+        if (c) this.state.conversations[id] = {
+          chatId: id, chatType: 'group', actorId: '', cwd: this.config.groupWorkspace || this.config.defaultWorkspace,
+          title: '新会话', preview: '', updatedAt: new Date().toISOString(), revision: (c.revision ?? 0) + 1,
+          groupStartRevision: (c.revision ?? 0) + 1,
+        };
+        delete this.state.history[id];
+      }
+      for (const [threadId, binding] of Object.entries(this.state.threadBindings)) {
+        if (!removed.has(binding.chatId)) continue;
+        this.state.excludedThreads.push(threadId);
+        delete this.state.threadBindings[threadId];
+      }
+      for (const [id, row] of Object.entries(this.state.results)) if (removed.has(row.chatId)) delete this.state.results[id];
+      for (const row of Object.values(this.state.notifications)) if (removed.has(row.chatId) && row.status === 'registered') row.status = 'cancelled';
+      for (const row of Object.values(this.state.artifacts)) if (removed.has(row.chatId) && row.status === 'registered') row.status = 'failed';
+    }
+    if (fullSync) this.state.groupsSyncedAt = new Date().toISOString();
+    this.save();
+    return { added, updated, removed: removed.size, changed };
   }
   isGroup(chatId: string, config = this.config): boolean {
-    const route = parseRoute(chatId);
-    return this.state.conversations[chatId]?.chatType === 'group'
-      || this.bots(config).find(bot => bot.id === route.botId)?.allowedGroups.includes(route.id) === true
-      || this.state.pendingGroups.some(group => group.botId === route.botId && group.chatId === route.id);
+    return this.state.conversations[chatId]?.chatType === 'group' || !!config.groups?.[chatId]
+      || !!this.state.departedGroupNames?.[chatId]
+      || !!config.allowedGroups?.includes(chatId) || this.state.pendingGroups.some(row => row.chatId === chatId);
   }
   isAuthorized(chatId: string, actorId: string, chatType?: 'p2p' | 'group'): boolean {
     if (chatId === 'local-preview') return true;
-    const route = parseRoute(chatId);
-    const bot = this.bot(route.botId);
-    return Boolean(bot?.allowedActors.includes(actorId) && (!(chatType === 'group' || this.isGroup(chatId)) || bot.allowedGroups.includes(route.id)));
+    if (!actorId || chatId.startsWith('bot:')) return false;
+    const group = this.isGroup(chatId) || chatType === 'group';
+    if (!group) return this.config.allowedActors.includes(actorId);
+    return !!this.config.allowedGroups?.includes(chatId) &&
+      this.config.groups?.[chatId]?.mode === 'all';
   }
   pendingGroup(botId: string, chatId: string, actorId: string): boolean {
     const old = this.state.pendingGroups.find(group => group.botId === botId && group.chatId === chatId);
     const notify = !old || Date.now() - Date.parse(old.lastSeenAt) > 5 * 60_000;
+    if (old && !notify) return false;
     if (old) Object.assign(old, { actorId, lastSeenAt: new Date().toISOString() });
     else this.state.pendingGroups.push({ botId, chatId, actorId, lastSeenAt: new Date().toISOString() });
     this.state.pendingGroups = this.state.pendingGroups.slice(-100);
     this.save(); return notify;
   }
-  authorizeGroup(botId: string, chatId: string, allow: boolean): void {
+  authorizeGroup(botId: string, chatId: string, allow: boolean, settings: Pick<GroupSettings, 'alias'> = {}): void {
     const bot = this.bot(botId);
     if (!bot) throw new Error('机器人不存在');
     const allowedGroups = bot.allowedGroups.filter(id => id !== chatId);
     if (allow) allowedGroups.push(chatId);
-    this.saveBot(botId, { allowedGroups });
+    const old = this.config.groups?.[chatId];
+    this.saveConfig({ allowedGroups, groups: { ...this.config.groups, [chatId]: {
+      ...old, mode: allow ? 'all' : 'off', enabledAt: allow ? Date.now() : undefined,
+      epoch: (old?.epoch ?? 0) + 1, ...settings
+    } } });
     this.state.pendingGroups = this.state.pendingGroups.filter(group => group.botId !== botId || group.chatId !== chatId);
     this.save();
   }
-  observeGroup(message: InboundMessage): void {
-    if (message.localOnly || message.chatType !== 'group' || !this.isAuthorized(message.chatId, message.actorId, 'group')) return;
-    const identityChanged = this.recordActorIdentity(message);
-    const route = parseRoute(message.chatId);
-    const persisted = this.rememberGroup({ id: message.id, chatId: route.id, botId: route.botId, sender: message.senderName || message.actorId,
-      role: 'user', text: message.text, at: message.at || new Date().toISOString(), replyTo: message.replyTo,
-      cwd: this.state.groupProjects[route.id] ?? this.state.conversations[message.chatId]?.cwd ?? this.config.defaultWorkspace });
-    if (identityChanged && !persisted) this.save();
-  }
-  rememberGroup(message: GroupMessage): boolean {
-    if (!message.text.trim()) return false;
-    const journal = this.state.groupMessages[message.chatId] ??= [];
-    // A human message may be delivered to every configured bot. Store the shared event once.
-    const id = message.role === 'user' ? parseRoute(message.id).id : message.id;
-    if (journal.some(item => item.id === id)) return false;
-    journal.push({ ...message, id, text: message.text.slice(0, 12000), sequence: ++this.state.groupMessageSequence });
-    if (journal.length > 100) journal.splice(0, journal.length - 100);
-    const groups = Object.entries(this.state.groupMessages).sort((a, b) => (b[1].at(-1)?.at ?? '').localeCompare(a[1].at(-1)?.at ?? ''));
-    for (const [key] of groups.slice(100)) delete this.state.groupMessages[key];
-    let characters = Object.values(this.state.groupMessages).reduce((total, items) => total + items.reduce((sum, item) => sum + item.text.length, 0), 0);
-    for (const [key, items] of groups.reverse()) {
-      if (!this.state.groupMessages[key]) continue;
-      while (characters > 2_000_000 && items.length) characters -= items.shift()!.text.length;
-      if (!items.length) delete this.state.groupMessages[key];
-    }
-    this.save();
-    return true;
-  }
-  groupContextKey(chatId: string, cwd: string, threadId: string): string {
-    const route = parseRoute(chatId);
-    return JSON.stringify([route.botId, this.bot(route.botId)?.appId ?? '', route.id, normalizeGroupWorkspace(cwd), threadId]);
-  }
-  planGroupContext(message: InboundMessage, cwd: string, threadId?: string, boundary?: GroupContextBoundary): GroupContextPlan {
-    if (!this.isGroup(message.chatId) || !this.isAuthorized(message.chatId, message.actorId)) return { text: '', seen: {} };
-    const known = threadId ? this.state.groupContextReceipts[this.groupContextKey(message.chatId, cwd, threadId)]?.seen : undefined;
-    return planGroupContext(this.state.groupMessages[parseRoute(message.chatId).id] ?? [], message, cwd, known, threadId,
-      this.botForChat(message.chatId)?.includeGroupContext ?? true, boundary);
-  }
-  groupContext(message: InboundMessage, cwd: string, threadId?: string): string {
-    return this.planGroupContext(message, cwd, threadId).text;
-  }
-  confirmGroupContext(operationId: string): void {
-    const operation = this.state.operations[operationId];
-    if (operation && this.mergeGroupContextReceipt(operation)) this.save();
-  }
-  private mergeGroupContextReceipt(operation: Operation): boolean {
-    const receipt = operation.groupContext;
-    if (!receipt || receipt.confirmed || !operation.threadId
-      || receipt.key !== this.groupContextKey(operation.chatId, operation.cwd, operation.threadId)) return false;
-    const current = this.state.groupContextReceipts[receipt.key] ?? { seen: {}, updatedAt: '' };
-    for (const [id, offset] of Object.entries(receipt.seen)) current.seen[id] = Math.max(current.seen[id] ?? 0, offset);
-    // The source journal is bounded; receipts for evicted messages are no longer useful.
-    const retained = new Set((this.state.groupMessages[parseRoute(operation.chatId).id] ?? []).map(item => item.id));
-    current.seen = Object.fromEntries(Object.entries(current.seen).filter(([id]) => retained.has(id)));
-    current.updatedAt = new Date().toISOString();
-    this.state.groupContextReceipts[receipt.key] = current;
-    receipt.confirmed = true;
-    receipt.seen = {}; // The merged per-thread receipt owns confirmed offsets.
-    return true;
-  }
 
-  rememberBotIdentity(botId: string, identity: { openId: string; name: string }): void {
-    const bot = this.bot(botId);
-    const openId = identityText(identity.openId);
-    if (!bot?.appId || !openId) return;
-    const value: BotIdentity = { appId: bot.appId, openId, name: identity.name.trim().slice(0, 100) };
-    const previous = this.state.botIdentities[botId];
-    if (previous?.appId === value.appId && previous.openId === value.openId && previous.name === value.name) return;
-    this.state.botIdentities[botId] = value;
-    this.save();
-  }
-  botIdentity(botId: string): BotIdentity | undefined {
-    const value = this.state.botIdentities[botId];
-    return value && this.bot(botId)?.appId === value.appId ? { ...value } : undefined;
-  }
-  /** Only the authenticated Feishu event path may supply actor identity evidence. */
-  rememberActorIdentity(message: InboundMessage): void {
-    if (this.recordActorIdentity(message)) this.save();
-  }
-  resolveGroupActor(sourceChatId: string, sourceActorId: string, targetBotId: string): string | undefined {
-    if (!this.isGroup(sourceChatId) || !this.isAuthorized(sourceChatId, sourceActorId, 'group')) return;
-    const sourceRoute = parseRoute(sourceChatId);
-    const sourceBot = this.bot(sourceRoute.botId);
-    const targetBot = this.bot(targetBotId);
-    if (!sourceBot?.appId || !targetBot?.appId || !targetBot.allowedGroups.includes(sourceRoute.id)) return;
-    const identities = this.state.groupActorIdentities[sourceRoute.id] ?? [];
-    const sources = identities.filter(value => value.botId === sourceRoute.botId && value.actorId === sourceActorId && value.appId === sourceBot.appId);
-    if (sources.length !== 1) return;
-    const source = sources[0]!;
-    const matches = identities.filter(value => value.botId === targetBotId && value.appId === targetBot.appId
-      && this.isAuthorized(conversationKey(targetBotId, sourceRoute.id), value.actorId, 'group') && sameActor(source, value));
-    return matches.length === 1 ? matches[0]!.actorId : undefined;
-  }
-  private recordActorIdentity(message: InboundMessage): boolean {
-    if (message.localOnly || message.chatType !== 'group' || !this.isAuthorized(message.chatId, message.actorId, 'group')) return false;
-    const route = parseRoute(message.chatId);
-    const bot = this.bot(route.botId);
-    const eventId = parseRoute(message.id).id;
-    // Synthetic handoffs, menus and card callbacks cannot create identity links.
-    if (!bot?.appId || !/^om_[a-zA-Z0-9_-]{1,180}$/.test(eventId)) return false;
-    const tenantKey = identityText(message.actorTenantKey);
-    const unionId = identityText(message.actorUnionId);
-    const userId = identityText(message.actorUserId);
-    const identities = this.state.groupActorIdentities[route.id] ??= [];
-    const previous = identities.find(value => value.botId === route.botId && value.actorId === message.actorId && value.appId === bot.appId);
-    const changedPrincipal = previous && ((tenantKey && previous.tenantKey && tenantKey !== previous.tenantKey)
-      || (unionId && previous.unionId && unionId !== previous.unionId) || (userId && previous.userId && userId !== previous.userId));
-    const evidence = changedPrincipal ? undefined : previous;
-    const oldEvents = evidence?.messageIds ?? [];
-    const sharedEvents = oldEvents.filter(id => identities.some(other => other.botId !== route.botId
-      && other.appId === this.bot(other.botId)?.appId && other.messageIds.includes(id))).slice(-4);
-    const recentEvents = [...oldEvents.filter(id => id !== eventId && !sharedEvents.includes(id)), eventId].slice(-(8 - sharedEvents.length));
-    const next = {
-      botId: route.botId, appId: bot.appId, actorId: message.actorId,
-      tenantKey: tenantKey ?? evidence?.tenantKey, unionId: unionId ?? evidence?.unionId, userId: userId ?? evidence?.userId,
-      // Preserve a small amount of proven cross-app evidence while bounding
-      // recent samples; normal one-bot conversation should not undo pairing.
-      messageIds: [...new Set([...sharedEvents, ...recentEvents])],
-    };
-    if (previous && previous.tenantKey === next.tenantKey && previous.unionId === next.unionId && previous.userId === next.userId
-      && previous.messageIds.length === next.messageIds.length && previous.messageIds.every(id => next.messageIds.includes(id))) return false;
-    const remaining = identities.filter(value => value.botId !== route.botId || value.actorId !== message.actorId);
-    remaining.push({ ...next, updatedAt: new Date().toISOString() });
-    this.state.groupActorIdentities[route.id] = remaining.slice(-200);
-    const groups = Object.entries(this.state.groupActorIdentities).sort((a, b) => (b[1].at(-1)?.updatedAt ?? '').localeCompare(a[1].at(-1)?.updatedAt ?? ''));
-    for (const [groupId] of groups.slice(100)) delete this.state.groupActorIdentities[groupId];
-    return true;
-  }
-  private clearBotIdentities(botId: string): boolean {
-    let changed = Boolean(this.state.botIdentities[botId]);
-    delete this.state.botIdentities[botId];
-    for (const [groupId, identities] of Object.entries(this.state.groupActorIdentities)) {
-      const next = identities.filter(value => value.botId !== botId);
-      if (next.length === identities.length) continue;
-      changed = true;
-      if (next.length) this.state.groupActorIdentities[groupId] = next;
-      else delete this.state.groupActorIdentities[groupId];
-    }
-    return changed;
-  }
-  /** Known private recipients remain selectable during a temporary connection outage. */
-  notificationTargets(config = this.config, engine: 'codex' | 'hermes' = 'codex'): DesktopNotificationTargetOption[] {
-    const bots = new Map(this.bots(config).map(bot => [bot.id, bot]));
+  notificationTargets(config = this.config): DesktopNotificationTargetOption[] {
+    const bot = this.bot(DEFAULT_BOT_ID, config)!;
     return Object.values(this.state.conversations).flatMap(conversation => {
       const route = parseRoute(conversation.chatId);
-      const bot = bots.get(route.botId);
       if (!/^oc_[\w-]+$/.test(route.id) || conversationKey(route.botId, route.id) !== conversation.chatId
         || !/^ou_[\w-]+$/.test(conversation.actorId) || this.isGroup(conversation.chatId, config)
-        || !bot?.appId.trim() || !bot.appSecret.trim() || (bot.engine ?? 'codex') !== engine || !bot.allowedActors.includes(conversation.actorId)) return [];
+        || !bot?.appId.trim() || !bot.appSecret.trim() || !bot.allowedActors.includes(conversation.actorId)) return [];
       return [{ chatId: conversation.chatId, actorId: conversation.actorId, botAppId: bot.appId, botId: bot.id, botName: bot.name }];
     });
   }
-  private initializeNotificationTarget(): boolean {
-    // A saved choice, including an explicit clear or a now-invalid recipient,
-    // must never be replaced when another robot or authorization is added.
-    let changed = false;
-    for (const engine of ['codex', 'hermes'] as const) {
-      const key = engine === 'hermes' ? 'hermesNotificationTarget' : 'desktopNotificationTarget';
-      if (this.config[key] !== undefined) continue;
-      const candidates = this.notificationTargets(this.config, engine);
-      if (candidates.length !== 1) continue;
-      const { chatId, actorId, botAppId } = candidates[0]!;
-      this.config[key] = { chatId, actorId, botAppId };
-      changed = true;
+  private initializeNotificationTarget(config = this.config): boolean {
+    if (config.desktopNotificationTarget !== undefined || this.choices.length) return false;
+    const candidates = this.notificationTargets(config);
+    if (candidates.length !== 1) return false;
+    const { chatId, actorId, botAppId } = candidates[0]!;
+    config.desktopNotificationTarget = { chatId, actorId, botAppId };
+    return true;
+  }
+  saveResult(row: SavedResult) {
+    const ordered = [row, ...Object.values(this.state.results).filter(item => item.id !== row.id)].slice(0, 300);
+    this.state.results = Object.fromEntries(ordered.map(item => [item.id, item]));
+    this.save();
+  }
+  isExcludedThread(id: string) { return this.state.excludedThreads.includes(id); }
+  isExpiredTurn(threadId: string, turnId: string): boolean {
+    return !!this.state.expiredTaskKeys[taskKey(threadId, turnId)];
+  }
+  pruneTaskRecords(now = Date.now()): void {
+    if (this.choices.length) return;
+    const cutoff = now - 30 * 24 * 60 * 60_000;
+    const expired = Object.values(this.state.operations).filter(op => op.source === 'feishu'
+      && ['completed', 'failed', 'uncertain'].includes(op.status)
+      && Date.parse(op.updatedAt || op.at) <= cutoff);
+    if (!expired.length) return;
+    const operations = { ...this.state.operations };
+    const expiredTaskKeys = { ...this.state.expiredTaskKeys };
+    for (const op of expired) {
+      // A delayed Feishu event or Codex snapshot must not replay a forgotten task.
+      expiredTaskKeys[taskKey(op.id)] = true;
+      if (op.threadId && op.turnId) expiredTaskKeys[taskKey(op.threadId, op.turnId)] = true;
+      delete operations[op.id];
     }
-    return changed;
+    try {
+      this.atomicWrite('state.json', { ...this.state, operations, expiredTaskKeys });
+    } catch {
+      console.warn('运行记录清理暂未写入，稍后自动重试。');
+      return;
+    }
+    Object.assign(this.state, { operations, expiredTaskKeys });
+    this.emit();
   }
 }
 
-function identityText(value: string | undefined): string | undefined {
-  return value && /^[a-zA-Z0-9_-]{1,200}$/.test(value) ? value : undefined;
+function taskKey(...ids: string[]): string {
+  return crypto.createHash('sha256').update(JSON.stringify(ids)).digest('base64url');
 }
-
-function sameActor(source: GroupActorIdentity, target: GroupActorIdentity): boolean {
-  if (source.tenantKey && target.tenantKey && source.tenantKey !== target.tenantKey) return false;
-  const sameTenant = Boolean(source.tenantKey && source.tenantKey === target.tenantKey);
-  if (sameTenant && source.userId && target.userId && source.userId !== target.userId) return false;
-  if (sameTenant && source.unionId && source.unionId === target.unionId) return true;
-  if (sameTenant && source.userId && source.userId === target.userId) return true;
-  // A globally unique message received by both app sockets proves the sender
-  // relationship without guessing from names or one-entry allowlists.
-  if (source.unionId && target.unionId && source.unionId !== target.unionId) return false;
-  return source.messageIds.some(id => target.messageIds.includes(id));
-}
-
 function readJson<T>(file: string, fallback: T): T {
   if (!fs.existsSync(file)) return structuredClone(fallback);
   try { return { ...fallback, ...JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) }; }

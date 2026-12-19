@@ -55,10 +55,10 @@ lines.on('line', line => {
   } else if (message.method === 'account/read') response(message.id, { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
   else if (message.method === 'model/list') response(message.id, { data: [{ model: 'test-model', displayName: 'Test Model', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high' }], nextCursor: null });
   else if (message.method === 'thread/read') response(message.id, { thread: { id: params.threadId, historyMode: 'paginated' } });
-  else if (message.method === 'thread/turns/list') response(message.id, { data: [{ startedAt: 1700000000, items: [
+  else if (message.method === 'thread/turns/list') response(message.id, { data: [{ id: 'history-turn', startedAt: 1700000000, items: [
     { type: 'userMessage', content: [{ type: 'text', text: 'Hello' }] },
-    { type: 'agentMessage', text: 'thinking', phase: 'commentary' },
-    { type: 'agentMessage', text: 'Hello back', phase: 'final_answer' },
+    { id: 'history-progress', type: 'agentMessage', text: 'working', phase: 'commentary' },
+    { id: 'history-final', type: 'agentMessage', text: 'Hello back', phase: 'final_answer' },
   ] }], nextCursor: null });
   else if (typeof message.id === 'string' && message.id.startsWith('approval-')) {
     approvalIndex++;

@@ -18,7 +18,15 @@ await fs.mkdir(product, { recursive: true });
 for (const folder of ['build/server', 'build/ui', 'desktop', 'scripts', 'skills']) {
   await fs.cp(path.join(root, folder), path.join(product, folder), {
     recursive: true,
-    filter: (sourcePath) => !['scripts/takeover.ps1', 'scripts/rollback.ps1'].includes(path.relative(root, sourcePath).split(path.sep).join('/')),
+    filter: async sourcePath => {
+      const relative = path.relative(root, sourcePath).split(path.sep).join('/');
+      if (relative.startsWith('build/server/') && relative.endsWith('.js')) {
+        // tsc leaves deleted modules in incremental workspaces.
+        const source = path.join(root, 'src', relative.slice('build/server/'.length, -3) + '.ts');
+        return fs.access(source).then(() => true, () => false);
+      }
+      return !['scripts/takeover.ps1', 'scripts/rollback.ps1', 'scripts/verify-hermes-uninstall.mjs'].includes(relative);
+    },
   });
 }
 const source = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));

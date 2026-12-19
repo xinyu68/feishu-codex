@@ -6,8 +6,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../src/server.js';
+import { sendMessageToFeishu } from '../src/message-client.js';
 import { Store } from '../src/store.js';
-import type { CodexRunInput, CodexRuntime, RuntimeEvent } from '../src/types.js';
+import type { CodexRunInput, CodexRuntime, FeishuOptions, RuntimeEvent } from '../src/types.js';
 
 async function fixture(t: test.TestContext, feishu?: NonNullable<Parameters<typeof startServer>[0]['feishu']>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-codex-http-'));
@@ -212,10 +213,9 @@ test('config and command endpoints validate schemas and reject invalid workspace
     ['/api/config', null, 'PUT'],
     ['/api/actors', { actorId: 'ou_person', allow: 'true' }],
     ['/api/actors', { actorId: 'oc_group', allow: true }],
-    ['/api/bind', { chatId: 'local-preview', cwd: 'relative' }],
-    ['/api/answer', { id: 'request', decision: 'delete' }],
-    ['/api/answer', { id: 'request', answers: [{ answers: ['bad'] }] }],
-    ['/api/answer', { id: 'request', answers: { q: { answers: [123] } } }],
+    ['/api/config',{adminId:'ou_unauthorized'},'PUT'],
+    ['/api/groups',{chatId:'bad',allow:true}],
+    ['/api/groups', { chatId: 'oc_team', allow: true, alias: 'x'.repeat(81) }],
     ['/api/connection', { enabled: 'true' }],
   ];
   for (const [endpoint, body, method] of invalidCases) {
@@ -224,6 +224,7 @@ test('config and command endpoints validate schemas and reject invalid workspace
     assert.ok((await response.json() as any).error);
   }
   assert.equal(h.app.store.config.defaultWorkspace, h.directory);
+  assert.equal(h.app.store.isAuthorized('oc_team', 'ou_member', 'group'), false);
   assert.equal(h.runs.length, 0);
 });
 
@@ -232,92 +233,9 @@ test('malformed JSON and missing required query arguments return useful client e
   const response = await fetch(`${h.base}/api/config`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Bridge-Token': h.token }, body: '{broken' });
   assert.equal(response.status, 400);
   assert.match((await response.json() as any).error, /JSON/);
-  assert.equal((await fetch(`${h.base}/api/history`)).status, 400);
-  assert.equal((await fetch(`${h.base}/api/sessions`)).status, 400);
+  for (const path of ['history','sessions','projects','bots','local-rooms']) assert.equal((await fetch(h.base+'/api/'+path)).status,404);
+  for (const path of ['bind','answer','new','send','stop']) assert.equal((await h.request('/api/'+path,{})).status,404);
   assert.equal((await fetch(`${h.base}/api/not-a-route`)).status, 404);
-});
-
-test('management preview rejects unknown chats and valid standalone turns retain context', async t => {
-  const h = await fixture(t);
-  const denied = await h.request('/api/chat', { chatId: 'oc_real_chat', text: '不要发到真实飞书' });
-  assert.equal(denied.status, 404);
-  assert.equal(h.runs.length, 0);
-  const invalid = await h.request('/api/chat', { chatId: 'local-preview', text: 'hello', cwd: 'not-absolute' });
-  assert.equal(invalid.status, 400);
-  const tooLong = await h.request('/api/chat', { chatId: 'local-preview', text: 'a'.repeat(30_001) });
-  assert.equal(tooLong.status, 400);
-  const started = await h.request('/api/chat', { chatId: 'local-preview', text: '记住测试编号', cwd: h.directory });
-  assert.equal(started.status, 202);
-  assert.equal((await started.json() as any).accepted, true);
-  for (let count = 0; count < 30 && h.app.bridge.conversations().some(item => item.busy); count++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(h.runs.length, 1);
-  assert.equal(h.runs[0]?.cwd, h.directory);
-  const next = await h.request('/api/chat', { chatId: 'local-preview', text: '继续' });
-  assert.equal(next.status, 202);
-  for (let count = 0; count < 30 && h.app.bridge.conversations().some(item => item.busy); count++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(h.runs[1]?.threadId, 'fake-thread');
-  const history = await (await fetch(`${h.base}/api/history?chatId=local-preview`)).json() as any;
-  assert.ok(history.messages.some((message: any) => message.text === '记住测试编号'));
-  assert.ok(history.messages.some((message: any) => message.text === '本机预览回复'));
-});
-
-test('management preview shares the authorized Feishu binding without sending to Feishu', async t => {
-  const h = await fixture(t);
-  h.app.store.authorize('ou_alice', true);
-  const current = h.app.store.conversation('oc_shared', 'ou_alice');
-  current.threadId = 'existing-feishu-thread';
-  const transportCalls: string[] = [];
-  h.app.bridge.transport = {
-    async start() {}, async close() {},
-    async sendText() { transportCalls.push('text'); return 'text-id'; },
-    async sendCard() { transportCalls.push('card'); return 'card-id'; },
-    async sendImage() { transportCalls.push('image'); return 'image-id'; }, async sendFile() { transportCalls.push('file'); return 'file-id'; },
-    async updateCard() { transportCalls.push('update'); },
-    async startTyping() { transportCalls.push('typing'); return async () => { transportCalls.push('clear-typing'); }; }
-  };
-  const preview = await h.request('/api/chat', { chatId: 'oc_shared', text: '从后台继续当前会话', cwd: h.directory, localOnly: false });
-  assert.equal(preview.status, 202);
-  for (let count = 0; count < 30 && h.app.bridge.conversations().some(item => item.busy); count++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(h.runs[0]?.threadId, 'existing-feishu-thread');
-  assert.equal(h.runs[0]?.cwd, h.directory);
-  assert.match(h.runs[0]!.prompt, /^【本地预览】仅在管理页回复/);
-  assert.deepEqual(transportCalls, []);
-  assert.equal(h.app.store.state.conversations['local-preview'], undefined);
-  const state = await (await fetch(`${h.base}/api/state`)).json() as any;
-  assert.equal(state.conversations.length, 1);
-  assert.equal(state.conversations[0].threadId, 'existing-feishu-thread');
-  const history = await (await fetch(`${h.base}/api/history?chatId=oc_shared`)).json() as any;
-  assert.ok(history.messages.some((item: any) => item.text === '从后台继续当前会话'));
-  assert.ok(history.messages.some((item: any) => item.text === '本机预览回复'));
-
-  const project = path.join(h.directory, 'second-project');
-  fs.mkdirSync(project);
-  assert.equal((await h.request('/api/bind', { chatId: 'oc_shared', cwd: project })).status, 200);
-  assert.equal((await h.request('/api/chat', { chatId: 'oc_shared', text: '新项目的第一句', cwd: project })).status, 202);
-  for (let count = 0; count < 30 && h.app.bridge.conversations().some(item => item.busy); count++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(h.runs[1]?.cwd, project);
-  assert.equal(h.runs[1]?.threadId, undefined);
-  assert.equal(h.app.store.state.conversations.oc_shared!.threadId, 'fake-thread');
-  assert.equal((await h.request('/api/new', { chatId: 'oc_shared' })).status, 200);
-  assert.equal(h.app.store.state.conversations.oc_shared!.threadId, undefined);
-  assert.equal(h.app.store.state.conversations.oc_shared!.cwd, project);
-  assert.deepEqual(transportCalls, []);
-});
-
-test('management preview cannot bypass actor authorization or use a stale project or slash command', async t => {
-  const h = await fixture(t);
-  const current = h.app.store.conversation('oc_shared', 'ou_alice');
-  current.threadId = 'existing-feishu-thread';
-  assert.equal((await h.request('/api/chat', { chatId: 'oc_shared', text: '执行', actorId: 'ou_other' })).status, 403);
-  h.app.store.authorize('ou_alice', true);
-  assert.equal((await h.request('/api/chat', { chatId: 'oc_shared', text: '执行', cwd: os.tmpdir() })).status, 409);
-  for (const text of ['/project', '/new', '/stop', '/status']) {
-    assert.equal((await h.request('/api/chat', { chatId: 'oc_shared', text })).status, 400);
-  }
-  assert.equal(h.runs.length, 0);
-  assert.equal(current.cwd, h.directory);
-  assert.equal(current.threadId, 'existing-feishu-thread');
-  assert.equal(h.app.store.state.conversations.oc_unknown, undefined);
 });
 
 test('actor authorization and model listing use local state and the injected runtime', async t => {
@@ -395,20 +313,6 @@ test('SSE reconnect starts with snapshot invalidation and strips raw runtime pay
   } finally { abort.abort(); reader.releaseLock(); }
 });
 
-test('stale binding revisions reject send, bind, new and stop without changing the selected task', async t => {
-  const h = await fixture(t);
-  await h.request('/api/new', { chatId: 'local-preview', cwd: h.directory });
-  const current = h.app.store.state.conversations['local-preview']!;
-  const before = current.revision!;
-  assert.equal((await h.request('/api/new', { chatId: 'local-preview', revision: before })).status, 200);
-  for (const endpoint of ['/api/chat', '/api/bind', '/api/new', '/api/stop']) {
-    const response = await h.request(endpoint, { chatId: 'local-preview', revision: before, cwd: h.directory, text: '不能发送到新任务' });
-    assert.equal(response.status, 409, endpoint);
-  }
-  assert.equal(h.runs.length, 0);
-  assert.equal(h.app.store.state.conversations['local-preview']!.revision, before + 1);
-});
-
 test('compiled static assets are served with correct types while private files remain inaccessible', async t => {
   const h = await fixture(t);
   // Default static resolution works for source tests and the packaged build/server layout.
@@ -421,7 +325,7 @@ test('compiled static assets are served with correct types while private files r
 });
 
 for (const previousAppId of ['', 'cli_1234567890abcdef']) test(
-  previousAppId ? 'successful app replacement retains the newly verified bot identity' : 'first setup retains bot identity without needing a reconnect', async t => {
+  previousAppId ? 'successful app replacement resets stale bindings' : 'first setup clears stale bindings', async t => {
     const appId = 'cli_abcdef0123456789';
     const identity = { openId: 'ou_new_bot', name: 'Codex' };
     const h = await fixture(t, {
@@ -434,13 +338,317 @@ for (const previousAppId of ['', 'cli_1234567890abcdef']) test(
       }; },
     });
     h.app.store.saveConfig({ appId: previousAppId, appSecret: previousAppId ? 'old-secret' : '', allowedActors: ['ou_old'], allowedGroups: ['oc_old'] });
-    if (previousAppId) h.app.store.rememberBotIdentity('default', { openId: 'ou_old_bot', name: 'Old bot' });
     h.app.store.conversation('oc_old', 'ou_old', undefined, 'group').threadId = 'old-thread';
     const response = await h.request('/api/credentials', { appId, appSecret: 'new-secret' });
     assert.equal(response.status, 200, await response.clone().text());
-    assert.deepEqual(h.app.store.botIdentity('default'), { ...identity, appId });
-    assert.deepEqual(new Store(h.directory).botIdentity('default'), { ...identity, appId });
     assert.equal(h.app.store.state.conversations.oc_old, undefined);
     assert.deepEqual(h.app.store.config.allowedActors, []);
     assert.deepEqual(h.app.store.config.allowedGroups, []);
   });
+
+test('directory identity cache, one-step first authorization and manual alias preserve the real account',async t=>{
+  const h=await fixture(t);
+  const {store,bridge}=h.app;
+  store.pendingActor('ou_member','oc_dm');
+  let calls=0;
+  bridge.transport={async userInfo(){calls++;return {name:'姓名',avatar:'https://example.feishu.cn/profile'};}} as any;
+  assert.ok(await bridge.refreshActor('ou_member'));
+  assert.ok(await bridge.refreshActor('ou_member'));
+  assert.equal(calls,1);
+  assert.equal((await h.request('/api/actors',{actorId:'ou_member',alias:'本地备注'})).status,200);
+  assert.equal((await h.request('/api/actors',{actorId:'ou_member',allow:true,setup:true})).status,200);
+  assert.equal(store.config.adminId,'ou_member');
+  assert.equal(store.config.desktopNotificationTarget?.chatId,'oc_dm');
+  assert.equal(store.actorName('ou_member'),'本地备注');
+  bridge.transport!.userInfo=async()=>{throw Error('permission');};
+  assert.equal(await bridge.refreshActor('ou_member',true),false);
+  assert.equal(store.config.actors!.ou_member!.name,'姓名');
+  assert.equal(store.actorName('ou_member'),'本地备注');
+  bridge.transport=undefined;
+  await h.request('/api/actors',{actorId:'ou_member',allow:false});
+  assert.equal(store.config.adminId,undefined);
+});
+
+test('records recover only exact unambiguous user turns and never execute them',async t=>{
+  const h=await fixture(t);
+  const {store}=h.app;
+  const c=store.conversation('oc_dm','ou_user',h.directory,'p2p');
+  c.threadId='historical';c.title='订单排查';
+  store.rememberThread(c);
+  for(const turnId of ['turn','ambiguous'])store.operation('om_'+turnId,{source:'feishu',chatId:c.chatId,actorId:c.actorId,cwd:c.cwd,threadId:c.threadId,turnId,status:'completed'});
+  for(const mode of ['start','steer'] as const) store.operation('om_'+mode,{source:'feishu',chatId:c.chatId,actorId:c.actorId,cwd:c.cwd,threadId:c.threadId,turnId:'pair',mode,status:'completed'});
+  h.codex.history=async()=>[
+    {turnId:'pair',role:'user',text:'【飞书消息】\n\n开始调查'},
+    {turnId:'pair',role:'user',text:'【飞书消息】\n\n追加范围'},
+    {turnId:'turn',role:'user',text:'【飞书消息】\n\n排查订单'},
+    {turnId:'turn',role:'assistant',text:'已完成',phase:'final_answer'},
+    {turnId:'ambiguous',role:'user',text:'Alice'},
+    {turnId:'ambiguous',role:'user',text:'Bob'},
+    {turnId:'other',role:'user',text:'unrelated'}
+  ];
+  assert.equal((await h.request('/api/records',{})).status,200);
+  const detail=async(id:string)=>await (await h.request('/api/records/detail',{id})).json() as any;
+  const row=await detail('om_turn');
+  assert.equal(row.request,'排查订单');
+  assert.equal(row.result,'已完成');
+  assert.equal(row.title,'订单排查');
+  assert.equal((await detail('om_ambiguous')).request,undefined);
+  assert.equal((await detail('om_start')).request,'开始调查');
+  assert.equal((await detail('om_steer')).request,'追加范围');
+  assert.equal((await h.request('/api/open-thread',{threadId:'../untrusted'})).status,400);
+  assert.equal(h.runs.length,0);
+});
+
+test('group records recover sender-prefixed prompts without instructions and ignore local previews', async t => {
+  const h = await fixture(t);
+  const { store } = h.app;
+  store.authorizeGroup('default', 'oc_team', true);
+  const c = store.conversation('oc_team', 'ou_user', h.directory, 'group');
+  c.threadId = 'historical-group';
+  store.rememberThread(c);
+  for (const turnId of ['member', 'admin', 'local']) {
+    store.operation('om_' + turnId, { source: 'feishu', chatId: c.chatId, actorId: c.actorId, cwd: c.cwd, threadId: c.threadId, turnId, status: 'completed' });
+  }
+  h.codex.history = async () => [
+    { turnId: 'member', role: 'user', text: '【飞书群聊 · 李四 · 普通成员】\n<feishu_instructions>"只读"</feishu_instructions>\n\n查日志' },
+    { turnId: 'admin', role: 'user', text: '【飞书群聊 · 李四 · 管理员】\n\n继续' },
+    { turnId: 'local', role: 'user', text: '【本地预览】\n\n测试' },
+  ];
+  assert.equal((await h.request('/api/records', {})).status, 200);
+  const detail = async (id: string) => await (await h.request('/api/records/detail', { id })).json() as { request?: string };
+  assert.equal((await detail('om_member')).request, '查日志');
+  assert.equal((await detail('om_admin')).request, '继续');
+  assert.equal((await detail('om_local')).request, undefined);
+});
+
+test('group reset checks the current thread before changing directory and preserves the private default',async t=>{
+  const h=await fixture(t);
+  const {store}=h.app;
+  store.authorizeGroup('default','oc_team',true);
+  const c=store.conversation('oc_team','ou_user',h.directory,'group');
+  c.threadId='original';store.rememberThread(c);
+  const dir=path.join(h.directory,'group-dir');fs.mkdirSync(dir);
+  assert.equal((await h.request('/api/groups/reset',{groupWorkspace:dir,sessions:{oc_team:'wrong'}})).status,409);
+  assert.equal(c.threadId,'original');
+  assert.equal(store.groupWorkspace('oc_team'),h.directory);
+  assert.equal((await h.request('/api/groups/reset',{groupWorkspace:dir,sessions:{oc_team:'original'}})).status,200);
+  assert.equal(c.threadId,undefined);
+  assert.equal(c.cwd,dir);
+  assert.equal(store.config.defaultWorkspace,h.directory);
+  assert.equal((await h.request('/api/config',{groupWorkspace:'relative'},'PUT')).status,400);
+});
+
+test('hourly cleanup uses the last update, keeps active work, and removes expired rows from list and detail',async t=>{
+  const now=Date.now(), hour=3_600_000;
+  t.mock.timers.enable({apis:['Date','setInterval'],now});
+  const h=await fixture(t);
+  const {store}=h.app;
+  const at=new Date(now-30*24*hour).toISOString();
+  const base={at,updatedAt:at,source:'feishu',chatId:'oc_dm',actorId:'ou_me',cwd:h.directory,revision:0} as const;
+  for(const status of ['received','submitting','submitted','completed','failed','uncertain'] as const) {
+    store.state.operations[status]={...base,id:status,status};
+  }
+  store.state.operations.recent={...base,id:'recent',status:'completed',updatedAt:new Date(Date.parse(at)+hour+1).toISOString()};
+  store.state.operations.local={...base,id:'local',status:'completed',source:'management'};
+  store.save();
+  t.mock.timers.tick(hour);
+  assert.deepEqual(Object.keys(store.state.operations).sort(),['local','received','recent','submitted','submitting']);
+  const state=await (await fetch(h.base+'/api/state')).json() as any;
+  assert.equal(state.operations.length,4);
+  assert.equal((await h.request('/api/records/detail',{id:'failed'})).status,404);
+  assert.equal((await h.request('/api/records/detail',{id:'recent'})).status,200);
+  t.mock.timers.tick(hour);
+  assert.equal(store.state.operations.recent,undefined);
+  assert.equal(h.runs.length,0);
+});
+
+test('shutdown rechecks approvals that appeared after the host idle check', async t => {
+  const h = await fixture(t);
+  const state = await (await fetch(h.base + '/api/idle-state')).json() as { pendingRequests: unknown[] };
+  assert.deepEqual(state.pendingRequests, []);
+  h.app.bridge.pendingRequests = () => [{
+    id: 'approval', kind: 'approval', title: '确认', text: '测试', chatId: 'oc_fixture', actorId: 'ou_me', createdAt: new Date().toISOString()
+  }];
+  assert.equal((await h.request('/api/shutdown', {})).status, 409);
+  assert.equal(h.closeCount, 0);
+});
+
+test('shutdown lets a new local MCP send finish before accepting exit', async t => {
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<string>();
+  const h = await fixture(t, { createTransport(options) { return {
+    async start() { options.onStatus('connected'); }, async close() {},
+    async sendCard() { started.resolve(); return release.promise; },
+    async sendText() { return ''; }, async sendImage() { return ''; }, async sendFile() { return ''; },
+    async updateCard() {}, async startTyping() { return async () => {}; },
+  }; } });
+  const { store } = h.app;
+  const target = { chatId: 'oc_fixture', actorId: 'ou_me', botAppId: store.config.appId };
+  store.saveConfig({ allowedActors: [target.actorId] });
+  store.conversation(target.chatId, target.actorId, h.directory, 'p2p');
+  store.saveConfig({ desktopNotificationTarget: target });
+  assert.equal((await h.request('/api/connection', { enabled: true })).status, 200);
+  const state = await (await fetch(h.base + '/api/idle-state')).json() as { activeWork: boolean };
+  assert.equal(state.activeWork, false);
+  const send = sendMessageToFeishu({ text: '测试消息', request_id: 'test-shutdown' }, { port: h.app.port });
+  try {
+    await Promise.race([started.promise, send]);
+    assert.equal((await h.request('/api/shutdown', {})).status, 409);
+  } finally {
+    release.resolve('om_sent');
+    assert.equal((await send).status, 'sent');
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  assert.equal((await h.request('/api/shutdown', {})).status, 200);
+  assert.equal((await fetch(h.base + '/health')).status, 503);
+});
+
+test('group sync on connection, reconnect and manual refresh respects current transport and permissions', async t => {
+  let client!: FeishuOptions;
+  let groups = [{ chatId: 'oc_team', name: '原群' }];
+  let fail = false;
+  const h = await fixture(t, { createTransport(options) {
+    client = options;
+    return {
+      async start() { options.onStatus('connected'); }, async close() { options.onStatus('stopped'); },
+      async listGroups() { if (fail) throw new Error('timeout'); return groups; },
+      async sendText() { return ''; }, async sendCard() { return ''; }, async sendImage() { return ''; }, async sendFile() { return ''; },
+      async updateCard() {}, async startTyping() { return async () => {}; },
+    };
+  } });
+  const sync = () => h.request('/api/groups/sync', {});
+  assert.equal((await sync()).status, 503);
+  assert.equal((await h.request('/api/connection', { enabled: true })).status, 200);
+  const { store } = h.app;
+  assert.equal(store.config.groups?.oc_team?.mode, 'off');
+  assert.equal((await h.request('/api/groups', { chatId: 'oc_team', allow: true })).status, 200);
+  groups.push({ chatId: 'oc_test', name: '新群' });
+  const manual = await (await sync()).json() as { added: number; message: string };
+  assert.equal(manual.added, 1);
+  assert.match(manual.message, /新增 1 个群/);
+  assert.ok(store.isAuthorized('oc_team', 'ou_new'));
+  assert.equal(store.config.groups?.oc_test?.mode, 'off');
+  fail = true;
+  assert.equal((await sync()).status, 503);
+  assert.ok(store.isAuthorized('oc_team', 'ou_new'));
+  fail = false;
+  client.onStatus('connecting');
+  groups = [{ chatId: 'oc_team', name: '改名' }];
+  client.onStatus('connected');
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(store.groupName('oc_team'), '改名');
+  assert.equal(store.knownGroups().has('oc_test'), false);
+  await client.onGroupEvent!({ kind: 'removed', chatId: 'oc_team' });
+  assert.equal((await h.request('/api/groups', { chatId: 'oc_team', allow: true })).status, 409);
+  const state = await (await fetch(h.base + '/api/state')).json() as any;
+  assert.ok(state.groupsSyncedAt);
+  assert.deepEqual(state.config.allowedGroups, []);
+  assert.equal(state.config.departedGroupNames.oc_team, '改名');
+  assert.equal((await h.request('/api/connection', { enabled: false })).status, 200);
+  await client.onGroupEvent!({ kind: 'added', chatId: 'oc_team' });
+  assert.equal(store.knownGroups().size, 0);
+});
+
+test('reconnecting the same socket invalidates the old in-flight group snapshot', async t => {
+  const stale = Promise.withResolvers<void>();
+  const h = await fixture(t);
+  let calls = 0;
+  h.app.bridge.transport = {
+    async listGroups() {
+      if (++calls === 1) { await stale.promise; return [{ chatId: 'oc_old' }]; }
+      return [{ chatId: 'oc_new' }];
+    },
+  } as any;
+  const previous = h.app.bridge.syncGroups();
+  h.app.bridge.cancelGroupSync();
+  await h.app.bridge.syncGroups();
+  stale.resolve();
+  await assert.rejects(previous, /连接已变化/);
+  assert.deepEqual([...h.app.store.knownGroups()], ['oc_new']);
+  h.app.bridge.transport = undefined;
+});
+
+test('three instruction fields can be saved, validated and reset independently', async t => {
+  const h = await fixture(t);
+  const defaults = h.app.store.publicConfig().instructionDefaults;
+  assert.deepEqual(Object.keys(defaults).sort(), ['commonInstructions', 'privateRoleInstructions', 'roleInstructions']);
+  assert.match(defaults.roleInstructions, /普通成员/);
+  assert.equal(defaults.privateRoleInstructions, '');
+  const edited = { commonInstructions: '通用', privateRoleInstructions: '个人', roleInstructions: '团队' };
+  assert.equal((await h.request('/api/config', edited, 'PUT')).status, 200);
+  const saved = new Store(h.directory).publicConfig();
+  for (const key of Object.keys(edited) as (keyof typeof edited)[]) {
+    assert.equal(saved[key], edited[key]);
+    assert.equal((await h.request('/api/config', { [key]: 7 }, 'PUT')).status, 400);
+    assert.equal((await h.request('/api/config', { [key]: 'a'.repeat(key === 'roleInstructions' ? 13001 : 12001) }, 'PUT')).status, 400);
+    const reset = await h.request('/api/config', { [key]: '   ' }, 'PUT');
+    assert.equal((await reset.json() as any).config[key], defaults[key]);
+  }
+  assert.equal(new Store(h.directory).publicConfig().roleInstructions, defaults.roleInstructions);
+});
+
+test('permission checks run in the background, coalesce, and never expose credentials or obsolete app results', async t => {
+  const slow = Promise.withResolvers<void>();
+  const clients: FeishuOptions[] = [];
+  const checks: string[] = [];
+  let unavailable = false;
+  const h = await fixture(t, {
+    async verifyCredentials() {},
+    createTransport(options) {
+      clients.push(options);
+      return {
+        async start() { options.onStatus('connected'); }, async close() { options.onStatus('stopped'); },
+        async checkPermissions() {
+          checks.push(options.appId);
+          if (clients[0] === options) {
+            await slow.promise;
+            return { note: '上一个应用' };
+          }
+          if (unavailable) throw new Error('error containing ' + options.appSecret);
+          return { scopes: [], events: [], callbacks: [], privateMetadata: options.appSecret };
+        },
+        async sendText() { throw new Error('must not send'); }, async sendCard() { throw new Error('must not send'); },
+        async sendImage() { return ''; }, async sendFile() { return ''; }, async updateCard() {},
+        async startTyping() { return async () => {}; },
+      };
+    },
+  });
+  const state = async () => {
+    const response = await (await fetch(h.base + '/api/state')).text();
+    assert.doesNotMatch(response, /new-permission-secret|privateMetadata|上一个应用/);
+    return JSON.parse(response);
+  };
+  const check = () => h.request('/api/permissions/check', {});
+  assert.equal((await check()).status, 409);
+  assert.equal((await h.request('/api/connection', { enabled: true })).status, 200);
+  assert.equal((await state()).permissionCheck.checking, true);
+  assert.equal((await check()).status, 200);
+  assert.equal(checks.length, 1);
+  const appId = 'cli_abcdef0123456789';
+  assert.equal((await h.request('/api/credentials', { appId, appSecret: 'new-permission-secret' })).status, 200);
+  slow.resolve();
+  clients[0]!.onPermissionError?.();
+  clients[1]!.onStatus('connecting');
+  clients[1]!.onStatus('connected');
+  const result = await state();
+  assert.equal(result.connection.status, 'connected');
+  assert.equal(result.permissionCheck.checking, false);
+  assert.ok(result.permissionCheck.checkedAt);
+  assert.ok(result.permissionCheck.items.some((item: { required: boolean; status: string }) => item.required && item.status === 'missing'));
+  assert.deepEqual(checks, ['cli_1234567890abcdef', appId]);
+  unavailable = true;
+  clients[1]!.onPermissionError?.();
+  const failed = await state();
+  assert.equal(failed.connection.status, 'connected');
+  assert.match(failed.permissionCheck.note, /重新检测/);
+  assert.deepEqual(failed.permissionCheck.items, []);
+  clients[1]!.onPermissionError?.();
+  assert.equal((await h.request('/api/permissions/check', {}, 'POST', { 'X-Bridge-Token': 'wrong' })).status, 403);
+  assert.equal(checks.length, 3);
+  unavailable = false;
+  assert.equal((await check()).status, 200);
+  assert.equal((await state()).permissionCheck.note, undefined);
+  assert.equal(checks.length, 4);
+  await h.request('/api/connection', { enabled: false });
+  assert.equal((await state()).permissionCheck, undefined);
+  assert.equal((await check()).status, 409);
+});

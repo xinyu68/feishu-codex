@@ -107,7 +107,7 @@ async function emitProgress(fx: ReturnType<typeof fixture>, count = 1) {
 function assertFinalCard(fx: ReturnType<typeof fixture>, messageId: string, text = '最终答案只发送一次') {
   const update = fx.updates.filter(call => call.messageId === messageId).at(-1);
   assert.ok(update, 'the original progress card must contain the final result');
-  assert.equal(update.card.buttons?.length ?? 0, 0);
+  assert.ok((update.card.buttons ?? []).every(b => b.command.startsWith('/return ')));
   assert.equal(update.card.text, text);
   return update;
 }
@@ -219,7 +219,7 @@ test('an uncertain final update preserves the answer without creating another ca
   assert.equal(fx.runs.length, 1); assert.equal(fx.sends.length, 1);
   const finalUpdates = fx.updates.filter(call => call.messageId === progress.messageId);
   assert.ok(finalUpdates.length >= 1);
-  assert.ok(finalUpdates.every(call => call.card.text.includes('最终答案只发送一次') && !call.card.buttons?.length), 'uncertain cleanup must not erase an answer which may already be visible');
+  assert.ok(finalUpdates.every(call => call.card.text.includes('最终答案只发送一次') && !isProgress(call.card)), 'uncertain cleanup must not erase an answer which may already be visible');
   assert.deepEqual(fx.recalls, []); assert.deepEqual(fx.completed, []);
   assert.deepEqual(Object.values(new Store(fx.dir).state.deliveries).map(delivery => delivery.status), ['uncertain']);
 });
@@ -278,9 +278,8 @@ test('long answers send every segment with no lost or duplicated content', async
   const fx = fixture(t); const answer = `第一段\n${'段落🙂\n'.repeat(2300)}最后一段`;
   fx.runtime.run = async input => { input.onThread?.('thread-a'); return { threadId: 'thread-a', text: answer }; };
   await fx.send('长回复');
-  assert.ok(fx.sends.length > 2); assert.equal(fx.sends.map(call => call.card.text).join(''), answer);
-  assert.ok(fx.sends.every(call => call.card.text.length <= 4500 && !/^[\uDC00-\uDFFF]/.test(call.card.text)));
-  assert.ok(fx.sends.every(call => !call.card.buttons?.length)); assert.deepEqual(fx.recalls, []);
+  assert.equal(fx.texts.map(t=>t.replace(/^\d+\/\d+\n/, '')).join(''), answer);
+  assert.ok(fx.sends.some(s=>s.card.buttons?.some(b=>b.command.startsWith('/result '))));
 });
 
 test('shared inputs with a local participant use one card and one completion reaction', async t => {
@@ -323,7 +322,7 @@ test('shared listeners wait for a confirmed final update before adding one compl
     assert.equal(fx.sends.length, 1); assert.deepEqual(fx.recalls, []);
     if (fail) {
       assert.deepEqual(fx.completed, []);
-      assert.ok(fx.updates.filter(call => call.messageId === progress.messageId).every(call => call.card.text.includes('等待送达确认的唯一答案') && !call.card.buttons?.length));
+      assert.ok(fx.updates.filter(call => call.messageId === progress.messageId).every(call => call.card.text.includes('等待送达确认的唯一答案') && !isProgress(call.card)));
     } else {
       assertFinalCard(fx, progress.messageId, '等待送达确认的唯一答案');
       assert.equal(fx.updates.length, 1);
@@ -474,7 +473,7 @@ test('questions and approvals keep their own card while progress becomes the fin
       await turn;
     }
     assert.ok(progress); assert.deepEqual(fx.recalls, []);
-    assert.ok(fx.updates.some(call => call.messageId === decisionCard!.messageId && !call.card.buttons?.length));
+    assert.ok(fx.updates.some(call => call.messageId === decisionCard!.messageId && !isProgress(call.card)));
     assert.equal(fx.sends.length, 2); assertFinalCard(fx, progress.messageId, '已根据你的决定完成');
     assert.equal(fx.completed.length, 1);
   });

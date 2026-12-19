@@ -9,9 +9,7 @@ import { CHANNEL_INSTRUCTIONS, channelContextParameters } from './channel-contex
 import { readTurnTiming } from './turn-timing.js';
 import { isThreadInitializationRace, isThreadWriterConflict, THREAD_WRITER_MESSAGE } from './codex-errors.js';
 import { CodexTransportError, CodexRpcError, IGNORE_SERVER_REQUEST, WebsocketCodexConnection, validateCodexWebsocketUrl, type CodexConnection } from './codex-websocket.js';
-import { consultationAborted, consultationInstructions, declineConsultationRequest } from './runtime-consult.js';
-import { GROUP_CONSULT_MCP_TIMEOUT_SECONDS, GROUP_CONSULT_TOOL_NAME } from './group-consult-request.js';
-import type { CodexRunInput, CodexRuntime, CodexUsage, DesktopRuntimeRequest, HistoryMessage, ModelInfo, RuntimeAnswer, RuntimeRequest, RuntimeRequestContext, RuntimeConsultInput, RuntimeEvent, UsageLimit, UsageWindow } from './types.js';
+import type { CodexRunInput, CodexRuntime, CodexUsage, DesktopRuntimeRequest, HistoryMessage, ModelInfo, RuntimeAnswer, RuntimeRequest, RuntimeRequestContext, RuntimeEvent, RuntimeThreadInfo, ThreadSettings, UsageLimit, UsageWindow } from './types.js';
 
 type RecordValue = Record<string, unknown>;
 type Wire = { id?: string | number; method?: string; params?: RecordValue; result?: unknown; error?: { message?: string; code?: number } };
@@ -28,10 +26,12 @@ export type CodexClientOptions = {
   loadedWatchIntervalMs?: number;
   /** A passive watcher must obey the same desktop ownership gate as a writer. */
   canWatch?: () => Promise<boolean>;
-  /** Consultation threads are persisted but must never be watched as desktop work. */
-  isConsultationThread?: (threadId: string) => boolean;
+  /** Ignore retired internal sessions when watching desktop work. */
+  isExcludedThread?: (threadId: string) => boolean;
   /** Executable and arguments are separate; never invoke a command shell. Also useful for protocol fixtures. */
   command?: Command;
+  /** Process-local options placed after app-server so root overrides cannot be discarded. */
+  appServerArgs?: string[];
 };
 
 const ACCESS_CONFIG = { sandbox_mode: 'danger-full-access', approval_policy: 'never' };
@@ -43,6 +43,7 @@ const GENERATED_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.
 type GeneratedImageStamp = { size: number; mtimeMs: number };
 
 function threadInstructionOverrides(input: CodexRunInput, channelContextProvided = false): { developerInstructions?: string } {
+  if (input.channelInstructions !== undefined) return {};
   // Omitting a role preserves native thread settings. An explicitly empty role
   // removes a previously configured role while retaining the channel guidance.
   if (input.threadId && input.roleInstructions === undefined) return {};
@@ -102,7 +103,7 @@ export class CodexClient implements CodexRuntime {
   private loadedWatchBusy = false;
   private observedLoaded = new Set<string>();
   /** Retain identities after cleanup so late broadcasts cannot become public notifications. */
-  private consultationThreads = new Set<string>();
+  private ephemeralThreads = new Set<string>();
 
   get supportsSteering(): boolean { return Boolean(this.options.websocketUrl); }
   subscribe(listener: (event: RuntimeEvent) => void): () => void {
@@ -110,7 +111,7 @@ export class CodexClient implements CodexRuntime {
     return () => this.listeners.delete(listener);
   }
   private emit(method: string, params: RecordValue): void {
-    if (this.consultationThreads.has(string(params.threadId)) || this.options.isConsultationThread?.(string(params.threadId))) return;
+    if (this.ephemeralThreads.has(string(params.threadId)) || this.options.isExcludedThread?.(string(params.threadId))) return;
     const event: RuntimeEvent = { method, threadId: string(params.threadId) || undefined, turnId: string(params.turnId) || string(record(params.turn).id) || undefined, params };
     for (const listener of this.listeners) { try { listener(event); } catch { /* A view cannot break the protocol. */ } }
   }
@@ -135,7 +136,7 @@ export class CodexClient implements CodexRuntime {
   }
 
   private async ensureWatch(threadId: string): Promise<void> {
-    if (!this.options.websocketUrl || this.closed || this.consultationThreads.has(threadId) || this.options.isConsultationThread?.(threadId)) return;
+    if (!this.options.websocketUrl || this.closed || this.ephemeralThreads.has(threadId) || this.options.isExcludedThread?.(threadId)) return;
     if (this.options.canWatch && !await this.options.canWatch()) { await this.releaseWatch(threadId); return; }
     let watcher = this.watchers.get(threadId);
     if (!watcher) { watcher = {}; this.watchers.set(threadId, watcher); }
@@ -171,10 +172,10 @@ export class CodexClient implements CodexRuntime {
           // acquire its writer lock in a second app-server process.
           const metadata = record(await connection.request('thread/read', { threadId, includeTurns: false }));
           const thread = record(metadata.thread);
-          if (thread.ephemeral === true) this.consultationThreads.add(threadId);
+          if (thread.ephemeral === true) this.ephemeralThreads.add(threadId);
           const loaded = string(thread.id) === threadId && ['active', 'idle', 'systemError'].includes(string(record(thread.status).type));
-          const allowed = loaded && thread.ephemeral !== true && !this.consultationThreads.has(threadId)
-            && !this.options.isConsultationThread?.(threadId) && (!this.options.canWatch || await this.options.canWatch());
+          const allowed = loaded && thread.ephemeral !== true && !this.ephemeralThreads.has(threadId)
+            && !this.options.isExcludedThread?.(threadId) && (!this.options.canWatch || await this.options.canWatch());
           if (!allowed || this.closed || this.watchers.get(threadId) !== entry) {
             connection.onFailure = undefined;
             if (entry.connection === connection) entry.connection = undefined;
@@ -247,7 +248,7 @@ export class CodexClient implements CodexRuntime {
           } while (cursor);
           return result;
         });
-        const loaded = new Set(ids.filter(threadId => !this.consultationThreads.has(threadId) && !this.options.isConsultationThread?.(threadId)));
+        const loaded = new Set(ids.filter(threadId => !this.ephemeralThreads.has(threadId) && !this.options.isExcludedThread?.(threadId)));
         for (const threadId of [...this.loadedWatchThreads]) {
           if (loaded.has(threadId)) continue;
           this.loadedWatchThreads.delete(threadId);
@@ -255,12 +256,12 @@ export class CodexClient implements CodexRuntime {
           if (!this.explicitWatchThreads.has(threadId)) await this.releaseWatch(threadId);
         }
         for (const threadId of ids) {
-          if (this.consultationThreads.has(threadId) || this.options.isConsultationThread?.(threadId)) continue;
+          if (this.ephemeralThreads.has(threadId) || this.options.isExcludedThread?.(threadId)) continue;
           this.loadedWatchThreads.add(threadId);
           const firstSeen = !this.observedLoaded.has(threadId);
           this.observedLoaded.add(threadId);
           await this.ensureWatch(threadId).catch(() => undefined);
-          if (this.consultationThreads.has(threadId) || this.options.isConsultationThread?.(threadId)) continue;
+          if (this.ephemeralThreads.has(threadId) || this.options.isExcludedThread?.(threadId)) continue;
           if (!firstSeen) continue;
           await this.withConnection(async connection => {
             const turns = await readRecentSharedTurnsBestEffort(connection, threadId);
@@ -297,7 +298,7 @@ export class CodexClient implements CodexRuntime {
     connection.onRequest = (method, params) => handleRuntimeRequest(input, method, params);
     try {
       await connection.initialize();
-      const channelContext = channelContextParameters(connection.initialized, input.channel !== undefined);
+      const channelContext = channelContextParameters(connection.initialized, input.channel !== undefined, input.channelInstructions);
       const compactChannelHeader = Boolean(channelContext.additionalContext);
       const response = record(await connection.request(input.threadId ? 'thread/resume' : 'thread/start', {
         ...(input.threadId ? { threadId: input.threadId, excludeTurns: true } : {}),
@@ -431,7 +432,7 @@ export class CodexClient implements CodexRuntime {
     };
     try {
       await connection.initialize();
-      const channelContext = channelContextParameters(connection.initialized, input.channel !== undefined);
+      const channelContext = channelContextParameters(connection.initialized, input.channel !== undefined, input.channelInstructions);
       const compactChannelHeader = Boolean(channelContext.additionalContext);
       recovery.creatingThread = !recovery.threadId;
       const response = recovery.threadId
@@ -498,10 +499,9 @@ export class CodexClient implements CodexRuntime {
         let current = input.threadId ? await currentSharedTurn(connection, threadId) : undefined;
         const submit = async (turn: RecordValue | undefined): Promise<RecordValue> => {
           if (run.stopped) throw new Error('已停止当前任务');
-          if (turn && input.allowSteering === false) throw new Error('目标角色正在桌面或其他入口处理任务，本次交接没有加入该任务。请等它结束后手动 @该机器人继续。');
+          if (turn && input.allowSteering === false) throw new Error('这个会话正在处理其他任务，请等它结束后再试。');
           await input.onBeforeSubmit?.();
-          // Resolve group context inside the submission lock, after the previous
-          // start/steer acknowledged exactly which messages reached this thread.
+          // Recheck access inside the submission lock, just before start/steer.
           const prompt = input.preparePrompt ? await input.preparePrompt(threadId, { compactChannelHeader }) : input.prompt;
           if (run.stopped) throw new Error('已停止当前任务');
           const content = [{ type: 'text', text: prompt, text_elements: [] }, ...(input.images ?? []).map(image => ({ type: 'localImage', path: image }))];
@@ -629,7 +629,7 @@ export class CodexClient implements CodexRuntime {
           const model = record(item);
           const id = string(model.model) || string(model.id);
           if (!id || model.hidden === true) continue;
-          models.push({ id, name: string(model.displayName) || id,
+          models.push({ id, name: string(model.displayName) || id, ...(model.isDefault === true ? { isDefault: true } : {}),
             efforts: array(model.supportedReasoningEfforts).map(value => string(record(value).reasoningEffort)).filter(Boolean),
             defaultEffort: string(model.defaultReasoningEffort) || 'medium' });
         }
@@ -640,19 +640,40 @@ export class CodexClient implements CodexRuntime {
     });
   }
 
-  async history(threadId: string): Promise<HistoryMessage[]> {
+  async history(threadId: string, turnIds?: string[]): Promise<HistoryMessage[]> {
     return this.withConnection(async connection => {
-      // Recent turns suffice for the management preview; thread/read does not acquire a writer lock.
+      // History lookup never resumes a thread. Older records may refer to turns outside the preview window.
       const metadata = record(await connection.request('thread/read', { threadId, includeTurns: false }));
       const thread = record(metadata.thread);
       if (thread.historyMode === 'paginated') {
-        const page = record(await connection.request('thread/turns/list', {
-          threadId, limit: 30, sortDirection: 'desc', itemsView: 'full',
-        }));
-        return parseHistory(array(page.data).reverse());
+        const wanted = new Set(turnIds);
+        const messages: HistoryMessage[] = [];
+        const cursors = new Set<string>();
+        let cursor: string | undefined;
+        do {
+          let page: RecordValue;
+          try {
+            page = record(await connection.request('thread/turns/list', {
+              threadId, limit: 30, sortDirection: 'desc', itemsView: 'full', ...(cursor && { cursor }),
+            }));
+          } catch (error) {
+            if (!turnIds || !(error instanceof CodexRpcError) || !/thread not loaded/i.test(error.message)) throw error;
+            // Unloaded sessions can still have a persisted history. Avoid thread/resume and its writer lock.
+            const snapshot = record(await connection.request('thread/read', { threadId, includeTurns: true }));
+            const turns = array(record(snapshot.thread).turns).filter(t => wanted.has(string(record(t).id)));
+            return [...parseHistory(turns), ...messages];
+          }
+          const turns = array(page.data).filter(t => !turnIds || wanted.delete(string(record(t).id)));
+          messages.unshift(...parseHistory(turns.reverse()));
+          cursor = string(page.nextCursor);
+          if (!cursor || cursors.has(cursor)) break;
+          cursors.add(cursor);
+        } while (wanted.size);
+        return messages;
       }
       const response = record(await connection.request('thread/read', { threadId, includeTurns: true }));
-      return parseHistory(array(record(response.thread).turns).slice(-30));
+      const turns = array(record(response.thread).turns);
+      return parseHistory(turnIds ? turns.filter(t => turnIds.includes(string(record(t).id))) : turns.slice(-30));
     });
   }
 
@@ -671,12 +692,13 @@ export class CodexClient implements CodexRuntime {
     }
   }
 
-  async threadInfo(threadId: string): Promise<{ threadId: string; cwd: string; title: string; isUserThread: boolean }> {
+  async threadInfo(threadId: string): Promise<RuntimeThreadInfo> {
     return this.withConnection(async connection => {
       const response = record(await connection.request('thread/read', { threadId, includeTurns: false }));
       const thread = record(response.thread);
       if (string(thread.id) !== threadId || !string(thread.cwd)) throw new Error('无法读取通知任务所属的 Codex 会话');
       return { threadId, cwd: string(thread.cwd), title: string(thread.name) || string(thread.preview) || `会话 ${threadId.slice(0, 8)}`,
+        model: string(thread.model) || undefined, effort: string(thread.reasoningEffort) || undefined,
         isUserThread: thread.ephemeral !== true && !Object.hasOwn(record(thread.source), 'subAgent') };
     });
   }
@@ -731,18 +753,41 @@ export class CodexClient implements CodexRuntime {
     finally { await this.disconnect(connection); }
   }
 
-  /** Update only the bridge collaboration policy without replacing a role or its history. */
-  async updateGroupHandoffPolicy(threadId: string, instructions: string): Promise<void> {
-    if (!this.options.websocketUrl) throw new Error('现有群会话的协作升级需要本机 Codex 连接，请新建角色会话。');
-    await this.serializeSubmission(threadId, () => this.withConnection(async connection => {
-      const result = record(await connection.request('thread/resume', { threadId, excludeTurns: true }));
-      if (string(record(record(result.thread).status).type) === 'active' || await currentSharedTurn(connection, threadId)) {
-        throw new Error('当前角色会话正在执行任务，协作升级将在下次空闲时继续。');
+  async nameThread(threadId: string, name: string): Promise<void> {
+    await this.withConnection(async connection => {
+      await connection.request('thread/name/set', { threadId, name }, 5000);
+    });
+  }
+
+  async updateThreadSettings(threadId: string, settings: ThreadSettings): Promise<void> {
+    await this.withConnection(async connection => {
+      let thread = record(record(await connection.request('thread/read', { threadId, includeTurns: false })).thread);
+      if (thread.id !== threadId || thread.ephemeral === true || Object.hasOwn(record(thread.source), 'subAgent')) {
+        throw new Error('无法确认当前 Codex 会话，未修改模型设置。');
       }
-      await connection.request('thread/inject_items', {
-        threadId, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: instructions }] }],
-      });
-    }));
+      // Only an explicit user command may load a saved thread to change its settings.
+      if (record(thread.status).type === 'notLoaded') {
+        thread = record(record(await connection.request('thread/resume', { threadId, excludeTurns: true })).thread);
+      }
+      if (thread.id !== threadId || record(thread.status).type !== 'idle') throw new Error('请等当前 Codex 会话空闲后再切换。');
+      const patch = { ...settings };
+      // Empty strings request the local defaults. Omitted fields must stay untouched.
+      if (patch.model === '' || patch.effort === '') {
+        const config = record(record(await connection.request('config/read', { cwd: thread.cwd, includeLayers: false })).config);
+        const models = await this.models();
+        if (patch.model === '') {
+          patch.model = string(config.model) || models.find(item => item.isDefault)?.id;
+          if (!patch.model) throw new Error('无法读取本机默认模型，请通过 /model 选择模型。');
+        }
+        if (patch.effort === '') {
+          const model = models.find(item => item.id === (patch.model || thread.model));
+          const configured = string(config.model_reasoning_effort);
+          patch.effort = configured && (!model?.efforts.length || model.efforts.includes(configured)) ? configured : model?.defaultEffort;
+          if (!patch.effort) throw new Error('无法读取默认推理强度，请通过 /effort 选择。');
+        }
+      }
+      await connection.request('thread/settings/update', { threadId, ...patch });
+    });
   }
 
   async usage(): Promise<CodexUsage> {
@@ -768,81 +813,6 @@ export class CodexClient implements CodexRuntime {
       usage.fetchedAt = new Date().toISOString();
       return usage;
     });
-  }
-
-  async consult(input: RuntimeConsultInput): Promise<{ threadId: string; text: string }> {
-    if (input.signal.aborted) throw consultationAborted();
-    const connection = this.connect(input.cwd);
-    const runInput: CodexRunInput = { cwd: input.cwd, prompt: input.prompt, onProgress: input.onProgress, onRequest: input.onRequest ?? declineConsultationRequest };
-    const tracker = new TurnTracker(runInput, this.options.idleTimeoutMs ?? 15 * 60_000, Boolean(this.options.websocketUrl));
-    let threadId = '';
-    let turnId = '';
-    let submitted = false;
-    let completed = false;
-    let stopping: Promise<void> | undefined;
-    const interrupt = (): Promise<void> => {
-      if (!threadId || !turnId || connection.isClosed) return Promise.resolve();
-      return stopping ??= connection.request('turn/interrupt', { threadId, turnId }, 2_000).then(() => undefined).catch(() => undefined);
-    };
-    const aborted = () => {
-      tracker.fail(consultationAborted());
-      void interrupt();
-    };
-    const check = () => { if (input.signal.aborted) throw consultationAborted(); };
-    input.signal.addEventListener('abort', aborted, { once: true });
-    connection.onFailure = error => tracker.fail(error);
-    connection.onNotification = (method, params) => {
-      if (string(params.threadId) !== threadId) return;
-      if (method === 'turn/started') {
-        turnId ||= string(record(params.turn).id);
-        if (input.signal.aborted) void interrupt();
-      }
-      tracker.notification(method, params);
-    };
-    connection.onRequest = (method, params) => {
-      if (method !== 'currentTime/read' && string(params.threadId) !== threadId) return Promise.resolve(IGNORE_SERVER_REQUEST);
-      return handleRuntimeRequest(runInput, method, params);
-    };
-    try {
-      await connection.initialize();
-      check();
-      const started = record(await connection.request(input.threadId ? 'thread/resume' : 'thread/start', input.threadId
-        ? { threadId: input.threadId, excludeTurns: true, developerInstructions: consultationInstructions(input) }
-        : { cwd: input.cwd, ephemeral: !input.persistent, sandbox: 'danger-full-access', approvalPolicy: 'never', config: ACCESS_CONFIG,
-          ...(input.model ? { model: input.model } : {}), developerInstructions: consultationInstructions(input) }));
-      threadId = string(record(started.thread).id);
-      if (!threadId) throw new Error('Codex 没有返回咨询会话编号。');
-      this.consultationThreads.add(threadId);
-      tracker.threadId = threadId;
-      check();
-      await input.onBeforeSubmit?.();
-      check();
-      submitted = true;
-      const result = record(await connection.request('turn/start', {
-        threadId, cwd: input.cwd, input: [{ type: 'text', text: input.prompt, text_elements: [] }],
-        approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' },
-        ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
-      }));
-      turnId ||= string(record(result.turn).id);
-      if (!turnId) throw new Error('Codex 没有返回咨询任务编号。');
-      tracker.setTurn(turnId);
-      check();
-      const snapshot = record(result.turn);
-      if (['completed', 'failed', 'interrupted'].includes(string(snapshot.status))) tracker.notification('turn/completed', { threadId, turn: snapshot });
-      const text = await tracker.result;
-      check();
-      completed = true;
-      return { threadId, text };
-    } catch (error) {
-      throw input.signal.aborted ? consultationAborted() : readableError(error);
-    } finally {
-      input.signal.removeEventListener('abort', aborted);
-      if (submitted && !completed) await interrupt();
-      tracker.dispose();
-      // Unsubscribe unloads an ephemeral thread after its last client detaches.
-      if (threadId && this.options.websocketUrl && !connection.isClosed) await connection.request('thread/unsubscribe', { threadId }, 2_000).catch(() => undefined);
-      await this.disconnect(connection);
-    }
   }
 }
 
@@ -927,7 +897,7 @@ class RpcConnection {
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
 
   constructor(command: Command, cwd: string, private readonly options: CodexClientOptions) {
-    this.child = spawn(command.command, [...command.args, 'app-server', '--stdio',
+    this.child = spawn(command.command, [...command.args, 'app-server', '--stdio', ...(options.appServerArgs ?? []),
       '-c', 'sandbox_mode="danger-full-access"', '-c', 'approval_policy="never"'], {
       cwd, env: { ...process.env, ...(options.codexHome ? { CODEX_HOME: options.codexHome } : {}) },
       shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
@@ -1035,7 +1005,6 @@ class TurnTracker {
   private done = false;
   private readonly items = new Map<string, { text: string; phase: string }>();
   private readonly earlyEvents: Array<{ method: string; params: RecordValue }> = [];
-  private readonly delegatedCalls = new Set<string>();
   private timer?: NodeJS.Timeout;
 
   constructor(private readonly input: CodexRunInput, private readonly idleTimeoutMs: number, private readonly strictTurn = false) {
@@ -1059,8 +1028,6 @@ class TurnTracker {
     if ((eventTurn && eventTurn !== this.turnId) || (this.strictTurn && !eventTurn)) return;
     const item = record(params.item);
     const itemId = string(item.id) || string(params.itemId);
-    if (method === 'item/started' && item.type === 'mcpToolCall' && item.server === 'feishu_completion' && item.tool === GROUP_CONSULT_TOOL_NAME) this.delegatedCalls.add(itemId);
-    if (method === 'item/completed') this.delegatedCalls.delete(itemId);
     this.touch();
     if ((method === 'item/started' || method === 'item/completed') && item.type === 'agentMessage') {
       const previous = this.items.get(itemId);
@@ -1114,7 +1081,7 @@ class TurnTracker {
   dispose(): void { if (this.timer) clearTimeout(this.timer); }
   private touch(): void {
     if (this.timer) clearTimeout(this.timer);
-    const timeout = this.delegatedCalls.size ? Math.max(this.idleTimeoutMs, GROUP_CONSULT_MCP_TIMEOUT_SECONDS * 1000) : this.idleTimeoutMs;
+    const timeout = this.idleTimeoutMs;
     this.timer = setTimeout(() => this.fail(new Error('Codex 长时间未返回事件，请检查网络后重试。')), timeout);
   }
   private progress(text: string): void {
@@ -1177,7 +1144,7 @@ function parseHistory(turns: unknown[]): HistoryMessage[] {
     const at = typeof turn.startedAt === 'number' ? new Date(turn.startedAt * 1_000).toISOString() : undefined;
     return array(turn.items).flatMap<HistoryMessage>(value => {
       const item = record(value);
-      if (item.type === 'agentMessage' && item.phase !== 'commentary' && string(item.text)) return [{ role: 'assistant' as const, text: string(item.text), at, id: string(item.id), turnId: string(turn.id), phase: string(item.phase) }];
+      if (item.type === 'agentMessage' && string(item.text)) return [{ role: 'assistant' as const, text: string(item.text), at, id: string(item.id), turnId: string(turn.id), phase: string(item.phase) }];
       if (item.type === 'userMessage') {
         const text = array(item.content).map(content => string(record(content).text)).filter(Boolean).join('\n');
         return text ? [{ role: 'user' as const, text, at, id: string(item.id), turnId: string(turn.id) }] : [];

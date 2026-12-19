@@ -1,6 +1,19 @@
 export const MESSAGE_TOOL_NAME = 'send_message_to_feishu';
 export const MESSAGE_CONNECTION_PATH = '/api/mcp/message-connection';
 export const MESSAGE_SEND_PATH = '/api/mcp/messages/default';
+export const GROUP_CONTEXT_PATH = '/api/mcp/group-context';
+export const GROUP_CONTEXT_TOOL = 'get_group_context';
+export type GroupContextScope = { threadId: string; turnId: string };
+
+export function groupContextScope(input: Record<string, unknown>): GroupContextScope {
+  const { threadId, turnId } = input;
+  if (Object.keys(input).some(key => key !== 'threadId' && key !== 'turnId')
+      || typeof threadId !== 'string' || !/^[\w-]{1,128}$/.test(threadId)
+      || typeof turnId !== 'string' || !/^[\w-]{1,128}$/.test(turnId)) {
+    throw new MessageSendError('invalid_scope', '无法确认当前飞书群聊任务。');
+  }
+  return { threadId, turnId };
+}
 export const MESSAGE_SEND_TIMEOUT_MS = 20_000;
 export type MessageRequest = { text: string; title?: string; request_id: string };
 export type MessageResult = { status: 'sent'; request_id: string; botName: string; messageId: string; deduplicated: boolean };
@@ -22,7 +35,7 @@ export const MESSAGE_REQUEST_SCHEMA = {
 export function validateMessageRequest(value: unknown): MessageRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new MessageSendError('invalid_request', '消息参数必须是对象。');
   const input = value as Record<string, unknown>;
-  if (Object.keys(input).some(key => !['text', 'title', 'request_id'].includes(key))) throw new MessageSendError('invalid_request', '只接受消息正文、标题和请求编号；接收位置由执行端来源和通知设置决定。');
+  if (Object.keys(input).some(key => !['text', 'title', 'request_id'].includes(key))) throw new MessageSendError('invalid_request', '只接受消息正文、标题和请求编号；接收位置由默认通知私聊设置决定。');
   const text = typeof input.text === 'string' ? input.text.trim() : '';
   const title = typeof input.title === 'string' ? input.title.trim() : undefined;
   if (!text || text.length > 6000) throw new MessageSendError('invalid_request', '消息正文须为 1–6000 个字符。');

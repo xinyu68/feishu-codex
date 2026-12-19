@@ -104,7 +104,7 @@ async function fixture(handler) {
   await once(server, 'listening');
   server.on('connection', socket => socket.on('message', raw => {
     const message = JSON.parse(raw.toString());
-    if (message.id) handler(message, result => socket.send(JSON.stringify({ id: message.id, result })));
+    if (message.id) handler(message, result => socket.send(JSON.stringify({ id: message.id, result })), socket);
   }));
   return { url: `ws://127.0.0.1:${server.address().port}`, close: async () => { for (const socket of server.clients) socket.terminate(); await new Promise(resolve => server.close(resolve)); } };
 }
@@ -255,5 +255,24 @@ test('idle probe uses bounded turn summary when latest turn contains a large pay
   try {
     assert.deepEqual(await runtimeProbe(fx.url, { idle: true }), { ready: true, active: 0 });
     assert.deepEqual(views, ['summary']);
+  } finally { await fx.close(); }
+});
+
+test('idle probe counts turns started after the loaded thread list without double counting', async () => {
+  const fx = await fixture((message, reply, socket) => {
+    if (message.method === 'initialize') return reply({});
+    if (message.method === 'thread/loaded/list') return reply({ data: ['listed'], nextCursor: null });
+    assert.equal(message.method, 'thread/read');
+    if (message.params.includeTurns) {
+      for (const threadId of ['listed', 'new-thread', 'new-thread']) {
+        socket.send(JSON.stringify({ method: 'turn/started', params: { threadId } }));
+      }
+    }
+    reply({ thread: { id: 'listed', status: { type: 'idle' }, turns: [] } });
+  });
+  try {
+    const result = await runtimeProbe(fx.url, { idle: true, details: true });
+    assert.equal(result.active, 2);
+    assert.deepEqual(result.tasks.map(task => task.id).sort(), ['listed', 'new-thread']);
   } finally { await fx.close(); }
 });

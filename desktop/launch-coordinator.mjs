@@ -15,14 +15,23 @@ export function validatePreferences(value) {
 export class LaunchPreferences {
   constructor({ read, write }) { this.read = read; this.write = write; this.value = { ...DEFAULT_PREFERENCES }; this.pending = Promise.resolve(); }
   async load() {
-    const stored = await this.read();
-    try { this.value = validatePreferences(stored); } catch { this.value = { ...DEFAULT_PREFERENCES }; }
+    let stored;
+    this.loadError = '';
+    try { stored = await this.read(); }
+    catch (error) {
+      this.loadError = error instanceof SyntaxError ? '启动设置文件已损坏，本次使用默认设置。重新保存设置可修复。' : '启动设置暂时无法读取，本次使用默认设置。请检查文件访问权限。';
+    }
+    try { this.value = validatePreferences(stored); }
+    catch {
+      if (stored != null) this.loadError = '启动设置格式无效，本次使用默认设置。重新保存设置可修复。';
+      this.value = { ...DEFAULT_PREFERENCES };
+    }
     return this.get();
   }
   get() { return { ...this.value }; }
   set(value) {
     const next = validatePreferences(value);
-    const operation = this.pending.catch(() => {}).then(async () => { await this.write(next); this.value = next; return this.get(); });
+    const operation = this.pending.catch(() => {}).then(async () => { await this.write(next); this.value = next; this.loadError = ''; return this.get(); });
     this.pending = operation;
     return operation;
   }
@@ -105,11 +114,11 @@ export class LaunchCoordinator {
     if (this.status?.runtime?.state === 'preparing') {
       return Promise.reject(new Error(this.status.reason || '正在准备 Codex 运行文件，请稍候。'));
     }
-    this.intent = null;
     const mode = this.status?.desktop?.mode;
     if (this.status?.codexUpdate) return this.launch();
     if (mode === 'independent') return this.reject(INDEPENDENT_MESSAGE);
     if (mode !== 'shared' && (mode !== 'closed' || this.status?.canWrite !== true)) return this.reject('后台尚未准备好。请等待服务就绪，或重试连接后再打开 Codex。');
+    this.intent = null;
     return this.launch();
   }
   reject(message) { this.publish({ state: 'error', message }); return Promise.reject(new Error(message)); }

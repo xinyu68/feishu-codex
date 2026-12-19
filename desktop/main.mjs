@@ -23,6 +23,8 @@ const bridgeOrigin = 'http://127.0.0.1:8790';
 let window, tray, quitting = false, lastStatus = { state: 'starting', hostConnecting: true, canWrite: false, reason: '正在连接本机服务…' };
 let pollBusy = false;
 let quitPromise;
+let quitProgress = '';
+let forceExitFailed = false;
 let updates;
 let freshSetupBusy = false, freshSetupJustCompleted = false;
 let restorePromise, restoreAttempted = false, restoreError = '';
@@ -66,12 +68,15 @@ const launch = new LaunchCoordinator({ openCodex: () => control('openCodex', 150
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { showWindow(); if (window) launch.requestAutoOpen(preferences.get()); });
+  app.on('second-instance', () => { showWindow(); if (window && !startupPaused()) launch.requestAutoOpen(preferences.get()); });
   app.whenReady().then(start).catch(error => { lastStatus = { state: 'error', reason: error.message, canWrite: false }; publishStatus(); });
 }
 
 function showWindow() { if (!window || process.env.FEISHU_CODEX_TEST_HIDDEN === '1') return; if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
-function currentStatus() { return { ...lastStatus, retryPending: hostConnection.retryPending, shellVersion: app.getVersion(), launch: launch.getState(), update: updates?.getState() ?? { phase: 'unavailable' } }; }
+function currentStatus() {
+  const status = quitProgress ? { state: 'stopping', reason: quitProgress, canWrite: false } : lastStatus;
+  return { ...status, preferencesWarning: preferences.loadError, retryPending: !forceExitFailed && hostConnection.retryPending, shellVersion: app.getVersion(), launch: launch.getState(), update: updates?.getState() ?? { phase: 'unavailable' } };
+}
 function publishStatus() { if (window && !window.isDestroyed()) window.webContents.send('desktop:status', currentStatus()); }
 
 async function readControlFile() {
@@ -159,7 +164,7 @@ async function hasLegacySetup() {
 async function setupFresh() {
   if (freshSetupBusy) throw new Error('正在准备本机服务，请稍候。');
   if (migrationActive(await migration.refresh())) throw new Error('旧版接管正在进行，请等待完成。');
-  freshSetupBusy = true;
+  freshSetupBusy = true; restoreError = '';
   try {
     await runPowerShell(path.join(productRoot, 'scripts', 'desktop-fresh-setup.ps1'),
       ['-ProductRoot', productRoot, '-NodePath', await resolveNode(), '-DataDir', dataDir], { timeout: 60_000 });
@@ -168,7 +173,8 @@ async function setupFresh() {
     freshSetupJustCompleted = true;
     await poll();
     return { ok: true };
-  } finally { freshSetupBusy = false; }
+  } catch (error) { restoreError = error.message; throw error; }
+  finally { freshSetupBusy = false; }
 }
 
 async function ownedHostPresence() {
@@ -184,11 +190,27 @@ async function ownedHostPresence() {
   return { host, children: childStates.includes('alive') ? 'alive' : childStates.includes('unknown') ? 'unknown' : 'dead' };
 }
 
+function startupPaused() {
+  return quitting || forceExitFailed || Boolean(quitPromise) || updates?.getState().phase === 'installing';
+}
+
+async function retryConnection() {
+  if (quitting || quitPromise || updates?.getState().phase === 'installing') throw new Error('正在退出，请稍后重试。');
+  if (forceExitFailed) hostConnection.reset();
+  forceExitFailed = false;
+  hostConnection.requestRetry();
+  lastStatus = { state: 'starting', hostConnecting: true, canWrite: false, reason: '正在重新连接本机服务…' };
+  publishStatus();
+  await poll();
+  return currentStatus();
+}
+
 async function poll() {
-  if (pollBusy || quitting) return; pollBusy = true;
+  if (pollBusy || startupPaused()) return; pollBusy = true;
   try {
     let deployment = await readJson(path.join(dataDir, 'desktop', 'deployment.json'));
     const migrationState = await migration.refresh();
+    if (startupPaused()) return;
     if (!migrationActive(migrationState) && deployment?.state === 'active' && !samePath(deployment.productRoot, productRoot) && !restoreAttempted) {
       await restoreExisting().catch(() => {});
       deployment = await readJson(path.join(dataDir, 'desktop', 'deployment.json'));
@@ -196,49 +218,75 @@ async function poll() {
     if (migrationActive(migrationState) || !deployment || deployment.state !== 'active' || !samePath(deployment.productRoot, productRoot)) {
       hostConnection.reset();
       const setupMode = deployment || await hasLegacySetup() ? 'restore' : 'fresh';
+      if (startupPaused()) return;
       lastStatus = { state: 'setup', canWrite: false, migration: migrationState,
         setupMode, setupInstalling: freshSetupBusy || Boolean(restorePromise),
-        reason: freshSetupBusy ? '正在准备本机服务…' : migrationActive(migrationState) ? migrationState.message : restoreError || (setupMode === 'fresh' ? '首次使用，先启动本机服务，然后在工作台连接飞书机器人。' : '原有飞书配置和偏好已保留，恢复连接后即可继续使用。') };
+        actionError: restoreError || undefined,
+        reason: migrationActive(migrationState) ? migrationState.message : undefined };
       if (window.webContents.getURL() !== bootstrapUrl) await window.loadURL(bootstrapUrl);
       return;
     }
-    lastStatus = await hostConnection.poll();
+    if (startupPaused()) return;
+    const next = await hostConnection.poll();
+    if (startupPaused()) return;
+    lastStatus = next;
     if (lastStatus.bridge?.state === 'ready' && window.webContents.getURL() === bootstrapUrl) {
       await window.loadURL(`${bridgeOrigin}/${freshSetupJustCompleted ? '?setup=feishu' : ''}`);
       freshSetupJustCompleted = false;
     }
   } catch (error) {
+    if (startupPaused()) return;
+    if (hostConnection.retryPending) hostConnection.reset();
     lastStatus = { state: 'error', canWrite: false, reason: error.message === 'fetch failed' ? '连接暂未恢复，可重试或查看日志。' : error.message };
   }
-  finally { pollBusy = false; launch.update(lastStatus); publishStatus(); }
+  finally {
+    pollBusy = false;
+    if (!startupPaused()) { launch.update(lastStatus); publishStatus(); }
+  }
 }
 
 function quitAll() {
+  if (updates?.getState().phase === 'installing') return Promise.resolve({ cancelled: true });
   if (!quitPromise) quitPromise = performQuit().finally(() => { quitPromise = null; });
   return quitPromise;
 }
 
-async function performQuit({ forUpdate = false } = {}) {
-  if (!forUpdate) {
-    const answer = await dialog.showMessageBox(window, { type: 'warning', title: '退出全部服务',
-      message: '退出 Feishu Codex 和关联服务？',
+async function forceQuit() {
+    const answer = await dialog.showMessageBox(window, { type: 'warning', title: '确认强制退出',
+      message: '强制退出 Feishu Codex 和关联服务？',
       detail: '将强制结束本应用的服务及关联 Codex，正在运行的任务会中断，已执行的操作不会撤销。独立启动的 Codex 会保留。',
-      buttons: ['退出全部服务', '取消'], defaultId: 1, cancelId: 1, noLink: true });
+      buttons: ['强制退出', '取消'], defaultId: 1, cancelId: 1, noLink: true });
     if (answer.response !== 0) return { ok: false, cancelled: true };
     launch.cancelPending(); quitting = true;
+    setQuitProgress('正在关闭后台服务…');
     let result;
     try { result = await forceQuitOwnedServices({ root: productRoot, dataDir }); }
     catch (error) { result = { warnings: [error.message] }; }
     await fs.appendFile(path.join(dataDir, 'desktop', 'force-exit.log'), `${new Date().toISOString()} ${JSON.stringify(result)}\n`).catch(() => {});
+    if (!result?.success || result.warnings?.length) {
+      quitting = false;
+      forceExitFailed = true;
+      const reason = '部分后台服务未能退出。自动启动已暂停，可重试连接或再次退出。';
+      lastStatus = { state: 'error', exitFailed: true, canWrite: false, reason };
+      throw new Error(reason);
+    }
     app.exit(0);
     return { ok: true, ...result };
-  }
+}
+
+function setQuitProgress(message) {
+  quitProgress = message;
+  publishStatus();
+}
+
+async function performQuit({ forUpdate = false } = {}) {
   try {
     launch.cancelPending();
     if (launch.inFlight) throw new Error('Codex 正在打开或切换连接，请等操作完成后再退出。');
     if (migrationActive(await migration.refresh())) throw new Error('首次接管正在进行。可以关闭窗口收起到托盘，请等接管完成后再退出应用。');
     const deployment = await readJson(path.join(dataDir, 'desktop', 'deployment.json'));
     if (hostConnection.requestedAt !== null || (deployment?.state === 'active' && samePath(deployment.productRoot, productRoot))) {
+      setQuitProgress(lastStatus.desktop?.mode === 'shared' ? '正在准备退出…' : '正在关闭后台服务…');
       try {
           try { await control('shutdown', 90_000); }
           catch (error) {
@@ -246,7 +294,11 @@ async function performQuit({ forUpdate = false } = {}) {
             const answer = await dialog.showMessageBox(window, { type: 'question', title: '退出 Feishu Codex',
               message: '同时退出 Codex？', detail: '将关闭本应用打开的 Codex，并停止飞书消息服务。若仍有任务正在运行，会保留服务并提示你。',
               buttons: ['退出应用和 Codex', '取消'], defaultId: 1, cancelId: 1, noLink: true });
-            if (answer.response !== 0) return { ok: false, cancelled: true };
+            if (answer.response !== 0) {
+              setQuitProgress('');
+              return { ok: false, cancelled: true };
+            }
+            setQuitProgress('正在关闭后台服务…');
             await control('shutdownAll', 120_000);
           }
       }
@@ -257,10 +309,22 @@ async function performQuit({ forUpdate = false } = {}) {
         if (presence.children !== 'dead') throw new Error('本机服务连接已中断，暂时无法核对剩余服务的进程归属。请重试连接后退出。');
       }
     }
-    quitting = true;
-    if (!forUpdate) app.quit();
+    if (!forUpdate) { quitting = true; app.quit(); }
     return { ok: true };
-  } catch (error) { showWindow(); lastStatus = { ...lastStatus, actionError: error.message }; publishStatus(); if (!forUpdate && process.env.FEISHU_CODEX_TEST_HIDDEN !== '1') await dialog.showMessageBox(window, { type: 'info', title: '暂时不能退出', message: error.message, buttons: ['知道了'] }); throw error; }
+  } catch (error) {
+    quitting = false;
+    showWindow(); lastStatus = { ...lastStatus, actionError: error.message }; setQuitProgress('');
+    if (!forUpdate && process.env.FEISHU_CODEX_TEST_HIDDEN !== '1') {
+      const answer = await dialog.showMessageBox(window, { type: 'warning', title: '暂时不能安全退出',
+        message: error.message, detail: '可以保留服务，稍后再退出。强制退出会中断正在运行的任务，已执行的操作不会撤销。',
+        buttons: ['保留服务', '强制退出…'], defaultId: 0, cancelId: 0, noLink: true });
+      if (answer.response === 1) {
+        try { return await forceQuit(); }
+        catch (failure) { lastStatus = { ...lastStatus, actionError: failure.message }; setQuitProgress(''); await dialog.showMessageBox(window, { type: 'error', title: '退出未完成', message: failure.message, buttons: ['知道了'] }); throw failure; }
+      }
+    }
+    throw error;
+  }
 }
 
 async function migrate() {
@@ -284,31 +348,48 @@ async function start() {
         if (typeof result.tag_name !== 'string') throw new Error('GitHub Release 版本无效');
         return result.tag_name;
       },
-      beforeInstall: () => performQuit({ forUpdate: true }) });
+      beforeInstall: () => performQuit({ forUpdate: true }),
+      onInstallFailure: async () => {
+        setQuitProgress('');
+        showWindow();
+        // The host acknowledges shutdown before Windows marks the scheduled task stopped.
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && await hostTaskState().catch(() => 'unknown') === 'running') {
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        hostConnection.reset();
+      } });
   }
   app.setAppUserModelId('local.feishu-codex.desktop');
   const area = screen.getPrimaryDisplay().workAreaSize;
   window = new BrowserWindow({ width: Math.min(1240, area.width), height: Math.min(800, area.height), minWidth: Math.min(900, area.width), minHeight: Math.min(620, area.height),
-    title: 'Feishu Codex', backgroundColor: '#f5f7fb', icon: path.join(here, 'assets', 'icon.ico'), show: false,
+    title: 'Feishu Codex', backgroundColor: '#ffffff', icon: path.join(here, 'assets', 'icon.ico'), show: false,
     webPreferences: { preload: path.join(here, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true },
   });
   window.removeMenu();
   window.on('close', event => {
     if (quitting) return;
     event.preventDefault();
+    if (updates?.getState().phase === 'installing') return;
     if (preferences.get().closeWindowAction === 'quit') void quitAll().catch(() => {});
     else window.hide();
   });
   window.once('ready-to-show', showWindow);
   window.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//.test(url) && !url.startsWith('http://127.0.0.1')) void shell.openExternal(url); return { action: 'deny' }; });
   window.webContents.on('will-navigate', (event, url) => { if (!(url === bootstrapUrl || url.startsWith(`${bridgeOrigin}/`))) event.preventDefault(); });
+  window.webContents.on('render-process-gone', () => {
+    if (!quitting) void window.loadURL(bootstrapUrl).catch(() => {});
+  });
+  window.webContents.on('did-fail-load', (_event, code, _description, url, mainFrame) => {
+    if (mainFrame && code !== -3 && url !== bootstrapUrl && !quitting) void window.loadURL(bootstrapUrl).catch(() => {});
+  });
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   if (process.env.FEISHU_CODEX_TEST_HIDDEN !== '1') {
     tray = new Tray(nativeImage.createFromPath(path.join(here, 'assets', 'icon.png')));
     tray.setToolTip('Feishu Codex · 飞书与桌面，接续任务');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: '打开 Feishu Codex', click: showWindow },
-      { label: '打开 Codex（连接飞书）', click: () => { void launch.openCodex().catch(error => { showWindow(); if (process.env.FEISHU_CODEX_TEST_HIDDEN !== '1') void dialog.showMessageBox(window, { type: 'info', title: '暂时无法打开 Codex', message: error.message, buttons: ['知道了'] }); }); } },
+      { label: '打开 Codex（连接飞书）', click: () => { if (startupPaused()) return showWindow(); void launch.openCodex().catch(error => { showWindow(); if (process.env.FEISHU_CODEX_TEST_HIDDEN !== '1') void dialog.showMessageBox(window, { type: 'info', title: '暂时无法打开 Codex', message: error.message, buttons: ['知道了'] }); }); } },
       { type: 'separator' }, { label: '退出全部服务', click: () => { void quitAll().catch(() => {}); } },
     ]));
     tray.on('double-click', showWindow);
@@ -327,17 +408,16 @@ async function start() {
     },
     openCodex: () => launch.openCodex(),
     switchToShared: () => launch.switchToShared(),
-    retry: async () => { hostConnection.requestRetry(); publishStatus(); await poll(); return currentStatus(); },
+    retry: retryConnection,
     openLogs: async () => { const directory = path.join(dataDir, 'desktop'); await fs.mkdir(directory, { recursive: true }); const error = await shell.openPath(directory); if (error) throw new Error(error); return { ok: true }; },
     checkForUpdates: async () => updates ? updates.check() : { phase: 'unavailable' },
     downloadUpdate: async () => { if (!updates) throw new Error('请先安装正式版应用。'); return updates.download(); },
     installUpdate: async () => {
       if (!updates) throw new Error('请先安装正式版应用。');
-      try { return await updates.install(); }
-      catch (error) {
-        if (quitting) { quitting = false; hostConnection.reset(); void poll(); }
-        throw error;
-      }
+      if (startupPaused()) throw new Error('请先恢复连接或等待退出操作完成。');
+      const result = await updates.install();
+      if (result.ok) { quitting = true; app.quit(); }
+      return result;
     },
     quit: quitAll,
     migrate,
@@ -345,7 +425,15 @@ async function start() {
     restoreExisting: async () => { const result = await restoreExisting(); await poll(); return result; },
     showWindow: async () => { showWindow(); return { ok: true }; },
   };
-  for (const [name, handler] of Object.entries(actions)) ipcMain.handle(`desktop:${name}`, async (event, ...args) => { assertCaller(event); try { if (args.length !== (name === 'setPreferences' ? 1 : 0)) throw new Error('无效的桌面操作参数。'); return await handler(...args); } catch (error) { throw new Error(error.message); } });
+  for (const [name, handler] of Object.entries(actions)) ipcMain.handle(`desktop:${name}`, async (event, ...args) => {
+    assertCaller(event);
+    if (args.length !== (name === 'setPreferences' ? 1 : 0)) throw new Error('无效的桌面操作参数。');
+    if (startupPaused() && ['openCodex', 'switchToShared', 'setupFresh', 'restoreExisting', 'migrate'].includes(name)) {
+      throw new Error(forceExitFailed ? '请先重试连接，恢复本机服务。' : '正在退出，请稍后重试。');
+    }
+    try { return await handler(...args); }
+    catch (error) { throw new Error(error.message); }
+  });
   await window.loadURL(bootstrapUrl);
   launch.start(preferences.get());
   setInterval(() => { void poll(); }, 2_000).unref();

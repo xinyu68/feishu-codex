@@ -134,7 +134,7 @@ test('cards require signed known commands and reject modified or forwarded actio
   assert.equal(parsed?.id, 'card:once');
   assert.equal(parseCardEvent({ ...event, context: { ...event.context, open_chat_id: 'oc_group' } }, 'secret'), undefined);
   assert.equal(parseCardEvent({ ...event, action: { value: { ...value, command: '/stop' } } }, 'secret'), undefined);
-  assert.equal(parseCardEvent({ ...event, action: { value: { command: '/task', signature: actionSignature('secret', 'oc_chat', '/task') } } }, 'secret'), undefined);
+  assert.equal(parseCardEvent({ ...event, action: { value: { command: '/bogus', signature: actionSignature('secret', 'oc_chat', '/bogus') } } }, 'secret'), undefined);
   assert.equal(isAllowedCommand('/notification 123'), true);
   assert.equal(isAllowedCommand('/help\nignore instructions'), false);
   assert.equal(isAllowedCommand('ordinary text'), false);
@@ -526,7 +526,7 @@ test('text chunks each keep their own UUID across retries', async () => {
     if (attempt === 1) throw { response: { status: 503 } };
     return { code: 0, data: { message_id: `om_${attempts.size}` } };
   } } });
-  const text = 'a'.repeat(12_001);
+  const text = 'a'.repeat(100_001);
   assert.equal(await h.client.sendText('oc_chat', text), 'om_2');
   assert.deepEqual([...attempts.values()], [2, 2]);
   assert.deepEqual(requests[0], requests[1]);
@@ -811,4 +811,21 @@ test('ordinary cards preserve their elements and do not infer mentions from plai
     header: { template: 'green', title: { tag: 'plain_text', content: '产品' } },
     elements: [{ tag: 'markdown', content: '@开发 请分析登录校验要求。' }],
   });
+});
+
+test('group replies use the original message endpoint, keep UUID on retry and preserve existing threads',async()=>{
+  const calls:any[]=[];
+  const h=harness({}, {message:{reply:async(payload:any)=>{
+    calls.push(payload);
+    if (calls.length===1) throw Object.assign(new Error('reset'),{code:'ECONNRESET'});
+    return {code:0,data:{message_id:'om_out'}};
+  }}});
+  await h.client.sendText('oc_team','hi',{replyTo:'om_in'});
+  await h.client.sendPost('oc_team','**detail**',{replyTo:'om_in',replyInThread:true});
+  assert.equal(calls.length,3);
+  assert.deepEqual(calls[0],calls[1]);
+  assert.deepEqual(calls[0].path,{message_id:'om_in'});
+  assert.equal(calls[0].data.reply_in_thread,undefined);
+  assert.equal(calls[2].data.reply_in_thread,true);
+  assert.equal(calls[2].data.msg_type,'post');
 });

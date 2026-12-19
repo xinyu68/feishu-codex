@@ -14,5 +14,5 @@ const server = http.createServer((request, response) => {
   response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'");
   response.end(fs.readFileSync(file));
 });
-server.listen(8795, '127.0.0.1', () => console.log('Isolated UI fixture: http://127.0.0.1:8795/?demo=1'));
+server.listen(8795, '127.0.0.1', () => console.log('Isolated UI fixture: http://127.0.0.1:8795/'));
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { server.close(); server.closeAllConnections(); });

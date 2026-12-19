@@ -11,10 +11,12 @@ export async function forceQuitOwnedServices({ root, dataDir, callerPid = proces
   if (!deployment || !samePath(deployment.productRoot, root)) return { skipped: true, warnings: [] };
   const roots = [];
   for (const role of ['host', 'bridge', 'runtime', 'relay', 'desktop']) {
-    const identity = await readJson(path.join(dataDir, 'desktop', `${role}-identity.json`)).catch(() => null);
-    if (Number.isInteger(identity?.pid) && identity.pid > 0 && typeof identity.exe === 'string' && Number.isFinite(Date.parse(identity.startedAt))) {
-      roots.push({ ...identity, role });
+    const identity = await readJson(path.join(dataDir, 'desktop', `${role}-identity.json`));
+    if (identity === null) continue;
+    if (!Number.isInteger(identity.pid) || identity.pid <= 0 || typeof identity.exe !== 'string' || !identity.exe || !Number.isFinite(Date.parse(identity.startedAt))) {
+      throw new Error('无法确认 ' + role + ' 的进程归属，已暂停强制退出。');
     }
+    roots.push({ ...identity, role });
   }
   const operationId = randomUUID(), file = path.join(dataDir, 'desktop', `force-exit-${operationId}.json`), resultFile = `${file}.result`;
   await atomicJson(file, { roots, callerPid, preserveExecutables: applicationExecutables(root) });

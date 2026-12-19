@@ -75,13 +75,15 @@ try {
   page.on('crash', () => pageEvents.push({ event: 'crash' }));
   page.on('close', () => pageEvents.push({ event: 'close', at: new Date().toISOString() }));
   await expect.poll(async () => (await page.evaluate(() => window.feishuCodex?.getStatus()))?.state, { timeout: 15_000 }).toBe('setup');
-  assert.equal(await page.locator('#fresh').isVisible(), true);
+  await expect(page.locator('#fresh')).toBeVisible();
+  await expect(page.locator('#title')).toHaveText('欢迎使用 Feishu Codex');
+  await expect(page.locator('#progress')).toBeHidden();
   assert.equal(await page.locator('#migrate').count(), 0);
   assert.equal((await page.evaluate(() => window.feishuCodex.getStatus())).setupMode, 'fresh');
   assert.equal(await page.locator('#error').textContent(), '');
   const capabilities = await page.evaluate(() => ({ node: typeof window.require, process: typeof window.process, methods: Object.keys(window.feishuCodex).sort() }));
   assert.equal(capabilities.node, 'undefined'); assert.equal(capabilities.process, 'undefined');
-  assert.deepEqual(capabilities.methods, ['getStatus', 'getPreferences', 'setPreferences', 'chooseWorkspace', 'switchToShared', 'migrate', 'setupFresh', 'restoreExisting', 'onStatus', 'openCodex', 'openLogs', 'quit', 'retry', 'showWindow'].sort());
+  assert.deepEqual(capabilities.methods, ['getStatus', 'getPreferences', 'setPreferences', 'chooseWorkspace', 'switchToShared', 'migrate', 'setupFresh', 'restoreExisting', 'onStatus', 'openCodex', 'openLogs', 'quit', 'retry', 'showWindow', 'checkForUpdates', 'downloadUpdate', 'installUpdate'].sort());
   const chosenWorkspace = path.join(dataDir, 'chosen-workspace');
   await fs.mkdir(chosenWorkspace);
   await mainEvaluate(`(() => { const {dialog} = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('electron'); globalThis.__originalFolderDialog = dialog.showOpenDialog; dialog.showOpenDialog = async (_window, options) => { globalThis.__folderDialogOptions = options; return {canceled: false, filePaths: [${JSON.stringify(chosenWorkspace)}]}; }; return true; })()`);
@@ -119,7 +121,15 @@ try {
   result.preferencesPersisted = true;
   result.beforeQuit = await page.evaluate(() => window.feishuCodex.getStatus());
   await fs.mkdir(path.join(root, 'artifacts'), { recursive: true });
-  await page.screenshot({ path: path.join(root, 'artifacts', process.argv[2] ? 'desktop-packaged-bootstrap.png' : 'desktop-bootstrap.png') });
+  await expect(page.locator('#fresh')).toBeVisible();
+  // A hidden BrowserWindow can suspend the rendering frames used by page.screenshot().
+  const screenshot = await mainEvaluate(`(async () => {
+    const { BrowserWindow } = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('electron');
+    const image = await BrowserWindow.getAllWindows()[0].capturePage(undefined, { stayHidden: true, stayAwake: true });
+    if (image.isEmpty()) throw new Error('启动窗口截图为空');
+    return image.toPNG().toString('base64');
+  })()`);
+  await fs.writeFile(path.join(root, 'artifacts', process.argv[2] ? 'desktop-packaged-bootstrap.png' : 'desktop-bootstrap.png'), Buffer.from(screenshot, 'base64'));
   const closeState = await mainEvaluate(`(() => { const {BrowserWindow} = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('electron'); const window = BrowserWindow.getAllWindows()[0]; window.close(); return {destroyed: window.isDestroyed(), visible: window.isVisible()}; })()`);
   assert.deepEqual(closeState, { destroyed: false, visible: false }, '关闭应隐藏到托盘，而不是销毁工作台');
   result.mainInspectorDetached = true;

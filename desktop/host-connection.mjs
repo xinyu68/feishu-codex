@@ -31,7 +31,15 @@ export class HostConnection {
     }
     let connection;
     try { connection = await this.readStatus(); }
-    catch { return this.disconnected(); }
+    catch {
+      // A retry can arrive before the next scheduled-task check detects the outage.
+      if (this.retryPending && this.lastContactAt !== null) {
+        this.reset();
+        this.retryPending = true;
+        return this.poll();
+      }
+      return this.disconnected();
+    }
     this.lastContactAt = this.now();
     this.nextTaskCheck = 0;
     this.task = 'running';
@@ -49,11 +57,11 @@ export class HostConnection {
   async disconnected() {
     const now = this.now();
     const elapsed = now - (this.lastContactAt ?? this.requestedAt);
+    if (!this.failure && elapsed >= 90_000) this.failure = '本机服务长时间未响应，可重试连接或查看日志。';
     if (!this.failure && elapsed >= 15_000 && now >= this.nextTaskCheck) {
       this.nextTaskCheck = now + 10_000;
       this.task = await this.taskState().catch(() => 'unknown');
       if (this.task === 'stopped') this.failure = '本机服务已停止，可点击“重试连接”。';
-      else if (this.task === 'unknown' && elapsed >= 90_000) this.failure = '暂时无法确认本机服务状态，可重试连接或查看日志。';
     }
     if (this.failure) {
       this.retryPending = false;

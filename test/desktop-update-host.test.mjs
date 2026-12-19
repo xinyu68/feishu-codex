@@ -69,6 +69,15 @@ for (const mode of ['closed', 'independent']) test(`host automatically restores 
   await until(async () => (await status()).canWrite);
   active = 1; packagePath = replacement.exe; roots = mode === 'closed' ? [] : [replacement]; connected = false;
   await until(async () => (await status()).codexUpdate?.state === 'recovering');
+  const { token } = JSON.parse(await fs.readFile(path.join(dataDir, 'desktop/host-control.json'), 'utf8'));
+  const response = await fetch(`http://127.0.0.1:${port}/control`, {
+    method: 'POST', headers: { 'X-Host-Token': token }, body: JSON.stringify({ action: 'openCodex' }),
+  });
+  assert.equal(response.status, 200);
+  const pending = await response.json();
+  assert.equal(pending.pending, true);
+  assert.match(pending.message, /等待进行中的任务/);
+  assert.equal((await status()).canWrite, false);
   await wait(150); assert.equal(launches, 0, 'an active shared task must delay recovery');
   active = 0;
   await until(async () => launches === 1 && (await status()).canWrite);

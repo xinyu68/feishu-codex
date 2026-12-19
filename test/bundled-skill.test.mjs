@@ -136,10 +136,17 @@ test('uninstall helper finds a recorded custom Codex home', async t => {
   assert.equal(await fs.access(fx.directory).then(() => true, () => false), false);
 });
 
-test('installs the packaged Codex Skill without dropping bundled guidance', async t => {
+test('upgrades the managed Skill for explicit Feishu sends only', async t => {
   const fx = await fixture(t);
   const root = fileURLToPath(new URL('..', import.meta.url));
   const source = path.join(root, 'skills', 'feishu-codex', 'SKILL.md');
-  assert.equal((await installBundledSkill({ root, codexHome: fx.codexHome })).status, 'installed');
-  assert.equal(await fs.readFile(fx.file, 'utf8'), await fs.readFile(source, 'utf8'));
+  await fx.install();
+  assert.equal((await installBundledSkill({ root, codexHome: fx.codexHome })).status, 'updated');
+  const skill = await fs.readFile(fx.file, 'utf8');
+  assert.equal(skill, await fs.readFile(source, 'utf8'));
+  assert.match(skill, /^description: .*明确要求/m);
+  assert.doesNotMatch(skill, /【飞书消息】|【飞书群聊|feishu_browser/);
+  for (const tool of ['request_feishu_completion_notification', 'send_message_to_feishu', 'send_artifact_to_feishu']) {
+    assert.ok(skill.includes(tool));
+  }
 });

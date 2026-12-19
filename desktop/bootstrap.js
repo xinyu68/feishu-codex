@@ -1,85 +1,187 @@
 const api = window.feishuCodex;
 const element = id => document.getElementById(id);
-let currentState = { state: 'starting' };
-let retryInFlight = false;
-let retryError = '';
+const actions = { fresh: 'setupFresh', restore: 'restoreExisting', retry: 'retry', switch: 'switchToShared', openCodex: 'openCodex' };
+const labels = {
+  ready: '已就绪', preparing: '准备运行文件', starting: '启动中', stopped: '尚未启动',
+  unhealthy: '暂未就绪', blocked: '需要处理', backoff: '等待重试',
+};
+const migrationSteps = ['starting', 'waiting_for_elevation', 'waiting_for_codex', 'running', 'migrating'];
 
-function updateStatus(state) {
-  currentState = state;
-  if (state.actionError || state.retryPending || ['ready', 'starting', 'setup'].includes(state.state)) {
-    retryError = state.actionError || '';
-  }
-  render(state);
-}
+let current = { state: 'starting' };
+let pending = '';
+let actionError = '';
+let logError = '';
+let revision = 0;
 
-function render(state) {
-  const preparingRuntime = state.runtime?.state === 'preparing';
-  const services = [state.runtime, state.bridge, state.relay].filter(Boolean);
-  const startingServices = state.state === 'paused' && !state.codexUpdate && !retryError && !['independent', 'unknown'].includes(state.desktop?.mode)
-    && state.launch?.state !== 'error' && services.some(service => ['starting', 'stopped'].includes(service.state))
-    && services.every(service => ['ready', 'starting', 'stopped'].includes(service.state));
-  const connecting = state.state === 'starting' || startingServices || state.retryPending || retryInFlight;
-  const migration = state.migration;
-  const active = ['starting', 'waiting_for_elevation', 'waiting_for_codex', 'running', 'migrating'].includes(migration?.status);
-  const blocked = state.state === 'setup' && ['blocked', 'restore'].includes(state.setupMode);
-  const fresh = state.state === 'setup' && state.setupMode === 'fresh';
-  element('title').textContent = blocked ? '发现已有本机数据' : fresh ? '开始连接飞书' : state.state === 'setup' ? '正在准备本机服务' : connecting ? '正在连接工作空间' : state.state === 'error' ? '连接需要一点帮助' : '连接你的工作空间';
-  element('description').textContent = (preparingRuntime && state.launch?.state === 'opening' && state.launch.message)
-    || (connecting && (state.state === 'starting' && state.reason || '正在连接本机服务…'))
-    || state.reason || '服务已经就绪，正在打开工作台…';
-  element('fresh').hidden = !fresh;
-  element('fresh').disabled = Boolean(state.setupInstalling || active);
-  element('fresh').textContent = state.setupInstalling ? '正在设置…' : '开始设置';
-  element('restore').hidden = !blocked;
-  element('restore').disabled = Boolean(state.setupInstalling || active);
-  element('restore').textContent = state.setupInstalling ? '正在恢复…' : '恢复连接';
-  element('retry').hidden = connecting || preparingRuntime || !['error', 'paused'].includes(state.state);
-  for (const name of ['runtime', 'bridge']) {
-    const status = state[name]?.state;
-    element(`${name}Dot`).className = `dot ${status === 'ready' ? 'ready' : status === 'blocked' || status === 'unhealthy' ? 'error' : ''}`;
-    element(`${name}Label`).textContent = ({ ready: '已连接', preparing: '准备运行文件', starting: '启动中', unhealthy: '暂未就绪', blocked: '需要处理', backoff: '等待重试' })[status] || (state.state === 'setup' ? (blocked ? '等待处理' : '设置后连接') : '等待连接');
-  }
-  element('error').textContent = retryError || (migration?.status === 'failed' ? '详细原因已保存在本机日志。可点击“查看日志”。' : '');
-  const switching = state.launch?.state === 'switching' || state.launch?.state === 'confirming';
-  const independent = state.desktop?.mode === 'independent';
-  const opening = state.launch?.state === 'opening';
-  const launchError = state.launch?.state === 'error';
-  const showLaunch = state.state !== 'setup' && !preparingRuntime && !connecting && (switching || independent || opening || launchError);
-  const canOpenDesktop = state.desktop?.mode === 'shared' || (state.canWrite === true && state.runtime?.state === 'ready' && state.bridge?.state === 'ready');
-  element('desktopGuidance').hidden = !showLaunch;
-  element('desktopTitle').textContent = switching ? '正在连接飞书' : independent ? 'Codex 已打开，但尚未连接飞书' : opening ? '正在打开 Codex' : 'Codex 尚未打开';
-  element('desktopDescription').textContent = switching ? state.launch.message : independent ? (launchError ? state.launch.message : '飞书发送已暂停。连接会重启 Codex；若有正在运行的任务，将会停止。') : state.launch?.message || '可以重试打开 Codex；如果飞书已连接，也可以先在飞书继续使用。';
-  element('switch').hidden = !showLaunch || !independent || switching;
-  element('openCodex').hidden = !showLaunch || !launchError || independent;
-  element('openCodex').textContent = canOpenDesktop ? '重试打开 Codex' : '重试连接';
-  element('openCodex').dataset.action = canOpenDesktop ? 'openCodex' : 'retry';
-  if (!element('openCodex').hidden) element('retry').hidden = true;
-}
-for (const [id, action] of [['retry', 'retry'], ['logs', 'openLogs'], ['fresh', 'setupFresh'], ['restore', 'restoreExisting'], ['switch', 'switchToShared'], ['openCodex', 'openCodex']]) element(id).addEventListener('click', async () => {
-  const button = element(id);
-  const method = id === 'openCodex' ? button.dataset.action || action : action;
-  if (button.hidden || button.disabled) return;
-  button.disabled = true;
-  if (method === 'retry') {
-    retryInFlight = true;
-    retryError = '';
-    render(currentState);
-  }
-  element('error').textContent = '';
-  try {
-    const result = await api[method]();
-    if (!result?.cancelled && (result?.error || result?.ok === false)) throw new Error(result.error || result.message || '操作未完成');
-    updateStatus(await api.getStatus());
-  } catch (error) {
-    if (method === 'retry') retryError = error.message;
-    element('error').textContent = error.message;
-  } finally {
-    button.disabled = false;
-    if (method === 'retry') {
-      retryInFlight = false;
-      render(currentState);
+// Draw the curves once. Only the highlights move while a connection is pending.
+function drawSignal() {
+  const strands = element('strands');
+  for (let i = 0; i <= 28; i++) {
+    const t = i / 28;
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    const bend = 30 * Math.sin(Math.PI * t);
+    line.setAttribute('d', `M-10 ${48 + 182*t}
+      C172 ${42 + 56*t + bend} 244 ${326 - 172*t} 430 ${237 - 120*t}
+      C562 ${174 - 83*t} 604 180 720 180
+      C860 180 896 ${264 - 146*t} 1032 ${218 - 106*t}
+      S1264 ${56 + 246*t - bend} 1450 ${130 + 166*t}`);
+    strands.append(line);
+    if (i === 7 || i === 20) {
+      const pulse = line.cloneNode();
+      pulse.classList.add('pulse');
+      pulse.setAttribute('pathLength', '1000');
+      strands.append(pulse);
     }
   }
+}
+
+function startupView(state) {
+  const { reason, migration, runtime, bridge, desktop, launch, codexUpdate } = state;
+  if (state.state === 'setup') {
+    if (migrationSteps.includes(migration?.status)) return { message: migration.message || reason, busy: true };
+    const fresh = state.setupMode === 'fresh';
+    const restore = ['restore', 'blocked'].includes(state.setupMode);
+    if (pending === 'fresh' || pending === 'restore' || (state.setupInstalling && !actionError) || (!fresh && !restore)) {
+      return { message: restore ? '正在恢复本机连接…' : '正在准备本机服务…', busy: true };
+    }
+    if (actionError) return { title: fresh ? '首次设置未完成' : '未能恢复本机连接', action: fresh ? 'fresh' : 'restore' };
+    return fresh
+      ? { title: '欢迎使用 Feishu Codex', message: reason || '先启动本机服务，下一步填写飞书应用凭证。', action: 'fresh' }
+      : { title: '恢复本机连接', message: reason || '已找到之前的配置，恢复后即可继续使用。', action: 'restore' };
+  }
+  if (state.state === 'stopping') return { message: reason || '正在关闭后台服务…', busy: true };
+  if (pending === 'retry' || (state.retryPending && state.state !== 'error')) return { message: '正在重新连接本机服务…', busy: true };
+  if (state.state === 'error') return { title: state.exitFailed ? '退出未完成' : '启动遇到问题', message: reason || '本机服务暂时无法连接。', action: 'retry' };
+  if (runtime?.state === 'preparing') {
+    const autoOpen = desktop?.mode === 'closed' && launch?.state === 'opening';
+    return { message: (autoOpen && launch.message) || reason || '正在准备 Codex 运行文件…', busy: true };
+  }
+  if (codexUpdate) {
+    return codexUpdate.state === 'expired'
+      ? { title: '更新后未能恢复连接', message: codexUpdate.message, action: 'retry' }
+      : { message: codexUpdate.message, busy: true };
+  }
+  if (['confirming', 'switching'].includes(launch?.state)) {
+    return { title: '正在连接飞书', message: launch.message, desktop: true, busy: true };
+  }
+  if (pending === 'switch') return { message: '正在检查 Codex 连接…', busy: true };
+  if (pending === 'openCodex') return { message: '正在打开 Codex…', busy: true };
+  if (state.state === 'starting') return { message: reason || '正在连接本机服务…', busy: true };
+  if (desktop?.mode === 'independent') {
+    return {
+      title: 'Codex 已打开，但尚未连接飞书', desktop: true, action: 'switch',
+      message: '连接后会重新打开 Codex，正在运行的任务将中断。请先保存工作。',
+    };
+  }
+  if (launch?.state === 'error') {
+    const canOpen = desktop?.mode === 'shared' || (state.canWrite && runtime?.state === 'ready' && bridge?.state === 'ready');
+    return canOpen
+      ? { title: '未能打开 Codex', message: launch.message, action: 'openCodex', desktop: true }
+      : { title: '暂时无法连接', message: reason || launch.message, action: 'retry' };
+  }
+  if (state.state === 'paused') {
+    const services = [runtime, bridge, state.relay].filter(Boolean);
+    const starting = desktop?.mode !== 'unknown' && !actionError
+      && services.some(s => ['starting', 'stopped'].includes(s.state))
+      && services.every(s => ['ready', 'starting', 'stopped'].includes(s.state));
+    if (!starting) return { title: '连接已暂停', message: reason || '请检查本机服务后重试。', action: 'retry' };
+    return { message: runtime?.state === 'ready' ? '正在启动本机消息服务…' : '正在启动 Codex 服务…', busy: true };
+  }
+  return { message: '正在打开管理页面…', busy: true };
+}
+
+function showText(id, text = '') {
+  const node = element(id);
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function render() {
+  const view = startupView(current);
+  const title = view.title || 'Feishu Codex';
+  showText('title', title);
+  element('title').classList.toggle('brand', !view.title);
+  for (const id of ['description', 'desktopDescription']) {
+    const visible = (id === 'desktopDescription') === Boolean(view.desktop);
+    element(id).hidden = !visible;
+    showText(id, visible ? view.message : '');
+  }
+  element('progress').hidden = !view.busy;
+  const setupFailed = current.state === 'setup' && current.migration?.status === 'failed' && !view.busy;
+  const error = actionError || (setupFailed && (current.migration.message || '上次设置未完成，请查看日志后重试。'));
+  showText('error', [error !== view.message && error, logError].filter(Boolean).join('\n'));
+  showText('freshLabel', actionError ? '重试设置' : '开始设置');
+  showText('warning', current.preferencesWarning);
+  for (const id of Object.keys(actions)) {
+    element(id).hidden = id !== view.action;
+    element(id).disabled = Boolean(pending);
+  }
+  showText('version', current.shellVersion ? 'v' + current.shellVersion : '');
+  const names = ['runtime', 'bridge', 'relay'];
+  element('details').hidden = !names.some(name => current[name]);
+  if (element('details').hidden && element('services').matches(':popover-open')) element('services').hidePopover();
+  for (const name of names) {
+    const status = current[name]?.state;
+    element(name + 'Label').parentElement.hidden = !current[name];
+    element(name + 'Label').dataset.state = status || '';
+    showText(name + 'Label', labels[status] || '等待连接');
+  }
+}
+
+function updateStatus(state) {
+  if (state.state !== current.state || state.setupMode !== current.setupMode) {
+    actionError = '';
+    logError = '';
+  }
+  if (state.actionError) actionError = state.actionError;
+  current = state;
+  render();
+}
+
+function errorText(error) {
+  return String(error?.message || error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
+}
+
+async function readStatus() {
+  const requested = ++revision;
+  try {
+    const state = await api.getStatus();
+    if (requested === revision) updateStatus(state);
+  } catch (error) {
+    if (requested === revision) updateStatus({ state: 'error', reason: errorText(error) });
+  }
+}
+
+for (const [id, method] of Object.entries(actions)) {
+  const button = element(id);
+  button.addEventListener('click', async () => {
+    if (pending || button.hidden || button.disabled) return;
+    pending = id;
+    actionError = '';
+    logError = '';
+    render();
+    try {
+      const result = await api[method]();
+      if (!result?.cancelled && (result?.error || result?.ok === false)) throw new Error(result.error || result.message || '操作未完成');
+      await readStatus();
+    } catch (error) {
+      actionError = errorText(error);
+    } finally {
+      pending = '';
+      render();
+    }
+  });
+}
+
+element('logs').addEventListener('click', async () => {
+  try {
+    await api.openLogs();
+    logError = '';
+  } catch (error) {
+    logError = '无法打开日志目录。' + errorText(error);
+  }
+  render();
 });
-api.onStatus(updateStatus);
-api.getStatus().then(updateStatus).catch(error => updateStatus({ state: 'error', reason: error.message }));
+
+drawSignal();
+api.onStatus(state => { revision++; updateStatus(state); });
+void readStatus();

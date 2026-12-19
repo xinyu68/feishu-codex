@@ -23,7 +23,7 @@ npm run test:ui
 npm run dev:ui
 ```
 
-打开 Vite 打印的地址，并加上 `?demo=1`。演示模式使用模拟项目、消息和账号，不连接真实飞书，不提交 Codex 任务。
+使用隔离的本机数据目录启动服务，再打开 Vite 输出的地址。自动化测试使用独立模拟服务。
 
 `npm run dev:desktop` 用于开发 Electron 壳；桌面宿主会读本机配置，首次设置可能注册本应用的后台任务，因此请在测试账号或隔离环境中进行真实生命周期联调。
 
@@ -50,7 +50,7 @@ GitHub Actions 中的 **Build Windows installer** 支持手动构建并保留构
 | `npm run typecheck` | 服务与前端类型 |
 | `npm test` | Codex 协议、去重、授权、通知、进程与安装生命周期 |
 | `npm run build` | 服务和界面生产构建 |
-| `npm run test:ui` | Edge 中的工作台、设置、会话切换与隔离 API 测试 |
+| `npm run test:ui` | Edge 中的连接、授权、设置与隔离 API 测试 |
 
 UI 测试服务使用本机 8795 / 8796 端口及临时数据。Windows 进程测试只操作自己创建的夹具进程。更深的宿主编排测试和安装卸载验收应在测试环境中显式运行，详见 [验收清单](testing.md)。
 

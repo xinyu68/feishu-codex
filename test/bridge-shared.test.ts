@@ -49,8 +49,8 @@ test('switching while active preserves submitted target; old stop card cannot st
   const command = fx.cards.find(card => card.buttons?.length)?.buttons![0]!.command;
   assert.equal(command, `/stop task ${encodeURIComponent(Object.keys(fx.store.state.operations)[0]!)} rev 0`);
   await fx.bridge.bind('chat', fx.dir, 'thread-b', 0);
-  await fx.send(command!); assert.deepEqual(fx.stopped, []);
-  await fx.bridge.stop('chat', 1); assert.deepEqual(fx.stopped, ['thread-b']);
+  await fx.send(command!); assert.deepEqual(fx.stopped, ['thread-a']);
+  await fx.bridge.stop('chat', 1); assert.deepEqual(fx.stopped, ['thread-a','thread-b']);
   fx.finished.resolve(); await pending;
   assert.equal(fx.bridge.conversations()[0]?.threadId, 'thread-b');
   assert.equal(fx.store.state.history.chat?.some(message => message.text === '唯一回复'), false);
@@ -299,4 +299,85 @@ test('revoking an actor stops detached flights and blocks writes after a slow gu
   const submitted = guarded.bridge.submit({ id: 'guarded', chatId: 'chat', actorId: 'actor', text: '不执行', localOnly: true });
   await tick(); guarded.store.authorize('actor', false); gate.resolve(); await assert.rejects(submitted, /授权已撤销/);
   assert.equal(guarded.runs.length, 0);
+});
+
+function modelFixture(t: test.TestContext) {
+  const fx = fixture(t);
+  fx.finished.resolve();
+  const live = { model: 'desktop-model', effort: 'medium' };
+  const updates: Array<{ threadId: string; model?: string; effort?: string }> = [];
+  fx.runtime.models = async () => [{ id: 'phone-model', name: 'Phone', efforts: ['medium', 'high'], defaultEffort: 'medium' }];
+  fx.runtime.threadInfo = async threadId => ({ threadId, cwd: fx.dir, title: threadId, ...live });
+  fx.runtime.updateThreadSettings = async (threadId, settings) => {
+    updates.push({ threadId, ...settings });
+    Object.assign(live, settings);
+  };
+  return { ...fx, live, updates };
+}
+
+test('shared status reads Codex settings and neither direct nor quoted follow-ups replay legacy overrides', async t => {
+  const fx = modelFixture(t);
+  fx.store.saveConfig({ model: 'bot-model', effort: 'low' });
+  await fx.bridge.bind('chat', fx.dir, 'thread-a');
+  Object.assign(fx.store.conversation('chat'), { model: 'old-model', effort: 'high' });
+  await fx.send('/status');
+  assert.match(fx.cards.at(-1)!.text, /模型：desktop-model/);
+  assert.match(fx.cards.at(-1)!.text, /推理强度：medium/);
+  await fx.send('继续');
+  const replyTo = Object.values(fx.store.state.results)[0]!.messageIds[0];
+  assert.ok(replyTo);
+  await fx.bridge.bind('chat', fx.dir, 'thread-b');
+  Object.assign(fx.store.conversation('chat'), { model: 'other-model', effort: 'xhigh' });
+  await fx.send('继续之前的问题', { replyTo });
+  assert.deepEqual(fx.runs.map(r => [r.threadId, r.model, r.effort]), [
+    ['thread-a', undefined, undefined], ['thread-a', undefined, undefined]
+  ]);
+  assert.equal(fx.store.conversation('chat').threadId, 'thread-b');
+  assert.deepEqual(fx.updates, []);
+});
+
+test('only explicit model and effort selections update an existing thread, leaving later desktop changes intact', async t => {
+  const fx = modelFixture(t);
+  await fx.bridge.bind('chat', fx.dir, 'thread-a');
+  await fx.send('/model id phone-model');
+  await fx.send('/effort high');
+  assert.equal(fx.runs.length, 0);
+  assert.equal(fx.updates[0]?.threadId, 'thread-a');
+  assert.equal(fx.updates[0]?.model, 'phone-model');
+  assert.deepEqual(fx.updates[1], { threadId: 'thread-a', effort: 'high' });
+  Object.assign(fx.live, { model: 'latest-desktop-model', effort: 'low' });
+  await fx.send('继续');
+  assert.deepEqual(fx.runs.map(r => [r.threadId, r.model, r.effort]), [['thread-a', undefined, undefined]]);
+  assert.equal(fx.updates.length, 2);
+  await fx.send('/status');
+  assert.match(fx.cards.at(-1)!.text, /模型：latest-desktop-model/);
+  assert.match(fx.cards.at(-1)!.text, /推理强度：low/);
+});
+
+test('a new shared thread uses the pending model only for its first turn', async t => {
+  const fx = modelFixture(t);
+  await fx.send('/new');
+  await fx.send('/model id phone-model');
+  await fx.send('开始');
+  await fx.send('继续');
+  assert.deepEqual(fx.runs.map(r => [r.threadId, r.model]), [
+    [undefined, 'phone-model'], ['thread-a', undefined]
+  ]);
+  assert.deepEqual(fx.updates, []);
+});
+
+test('effort menu follows the current model and a rejected setting cannot affect a subsequent message', async t => {
+  const fx = modelFixture(t);
+  await fx.bridge.bind('chat', fx.dir, 'thread-a');
+  fx.runtime.models = async () => [{ id: fx.live.model, name: 'Desktop', efforts: ['high', 'ultra'], defaultEffort: 'high' }];
+  await fx.send('/effort');
+  assert.ok(fx.cards.at(-1)!.buttons?.some(b => b.command === '/effort ultra'));
+  await fx.send('/effort ultra');
+  assert.deepEqual(fx.updates, [{ threadId: 'thread-a', effort: 'ultra' }]);
+  fx.runtime.updateThreadSettings = async () => { throw Error('更新未完成'); };
+  await fx.send('/effort high');
+  assert.match(fx.cards.at(-1)!.text, /更新未完成/);
+  await fx.send('继续');
+  assert.equal(fx.runs[0]?.effort, undefined);
+  assert.equal(fx.live.effort, 'ultra');
 });

@@ -98,7 +98,10 @@ test('startup replaces a pre-reboot runtime record when a protected service hold
     },
   });
   await host.whenIdle();
-  await assert.rejects(fs.stat(record), { code: 'ENOENT' });
+  assert.equal(launches, 1);
+  assert.deepEqual(JSON.parse(await fs.readFile(record, 'utf8')), {
+    pid: 85000, exe: executable, startedAt: '2026-12-02T01:26:59.0000000Z',
+  });
   for (let i = 0; i < 2; i++) { clock += 5000; poll(); await host.whenIdle(); }
   const state = JSON.parse(await fs.readFile(path.join(fx.directory, 'host-state.json'), 'utf8'));
   assert.equal(state.runtime.state, 'ready');

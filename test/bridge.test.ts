@@ -307,7 +307,7 @@ test('local preview queues on the real conversation and command or runtime error
   assert.equal(runCount, 2);
   assert.deepEqual(cards, []);
   assert.ok(store.state.history.oc_chat?.some(item => /排队/.test(item.text)));
-  assert.ok(store.state.history.oc_chat?.some(item => /页面按钮/.test(item.text)));
+  assert.ok(store.state.history.oc_chat?.some(item => /不支持飞书命令/.test(item.text)));
   assert.ok(store.state.history.oc_chat?.some(item => /本地运行出错/.test(item.text)));
 });
 
@@ -365,7 +365,7 @@ test('status exposes a completed but unconfirmed reply and preserves the saved a
   assert.ok(fx.store.state.history.oc_chat!.some(item => item.role === 'assistant' && item.text === '完成'));
   await fx.send('/status');
   assert.match(fx.cards.at(-1)!.card.text, /状态：空闲[\s\S]*最近回复：送达未确认/);
-  assert.match(fx.cards.at(-1)!.card.text, /本机工作台查看本轮结果/);
+  assert.match(fx.cards.at(-1)!.card.text, /\/result 获取已保存的结果/);
   assert.match(fx.cards.at(-1)!.card.text, /最近提问：Check lost reply/);
   const restarted = new Store(fx.dir);
   const bridge = new Bridge(restarted, fx.runtime, { projects: async () => [], threads: async () => [] });
@@ -464,4 +464,19 @@ test('status retains the actual latest question instead of overwriting it with a
   assert.match(fx.cards.at(-1)!.card.text, /会话：Native title[\s\S]*最近提问：The current question/);
   assert.doesNotMatch(fx.cards.at(-1)!.card.text, /The very first question/);
   assert.equal(fx.store.conversation('oc_chat').preview, 'The current question');
+});
+
+test('private help explains commands and preserves shortcuts without starting a turn', async t => {
+  const { send, cards, runs } = fixture(t);
+  await send('/help');
+  const help = cards.at(-1)!.card;
+  assert.match(help.text, /\/new .*下次提问/);
+  assert.match(help.text, /\/session .*当前项目/);
+  assert.match(help.text, /\/result .*不会重新执行/);
+  assert.doesNotMatch(help.text, /\/(enable|disable|choice|resume|approve)\b/);
+  assert.ok(help.buttons?.some(b => b.command === '/more'));
+  await send('/more', { actionMessageId: 'help-card' });
+  assert.equal(cards.at(-1)!.messageId, 'help-card');
+  assert.ok(cards.at(-1)!.card.buttons?.some(b => b.command === '/help'));
+  assert.equal(runs.length, 0);
 });

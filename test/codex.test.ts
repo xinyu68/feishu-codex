@@ -7,11 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { CodexClient } from '../src/codex.js';
 import type { RuntimeRequest } from '../src/types.js';
 
-async function fixture(scenario: string) {
+async function fixture(scenario: string, appServerArgs?: string[]) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'feishu-codex-rpc-'));
   const client = new CodexClient({
     command: { command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url)), scenario, directory] },
-    codexHome: directory, requestTimeoutMs: 15_000, idleTimeoutMs: 30_000,
+    codexHome: directory, requestTimeoutMs: 15_000, idleTimeoutMs: 30_000, appServerArgs,
   });
   return { client, directory,
     async trace() {
@@ -80,44 +80,6 @@ test('concurrent independent threads do not mix results', async () => {
   } finally { await fx.cleanup(); }
 });
 
-test('standalone consultation starts an ephemeral session and forwards approvals and questions', async () => {
-  const fx = await fixture('approval');
-  try {
-    const result = await fx.client.consult({ cwd: fx.directory, prompt: 'analyze supplied text', roleInstructions: 'product perspective',
-      model: 'consult-model', effort: 'high', signal: new AbortController().signal,
-      onRequest: async () => ({ decision: 'accept', answers: { pick: { answers: ['confirmed'] } } }) });
-    assert.equal(result.text, 'new-thread: final answer');
-    const rows = await fx.trace();
-    const start = rows.find(row => row.method === 'thread/start').params;
-    assert.equal(start.ephemeral, true);
-    assert.equal(start.sandbox, 'danger-full-access');
-    assert.equal(start.model, 'consult-model');
-    assert.match(start.developerInstructions, /本轮允许按需使用当前可用的 Skill、MCP/);
-    assert.doesNotMatch(start.developerInstructions, /不要调用任何工具/);
-    assert.match(start.developerInstructions, /product perspective/);
-    assert.equal(rows.some(row => ['thread/resume', 'turn/steer'].includes(row.method)), false);
-    const answers = rows.filter(row => String(row.id).startsWith('approval-'));
-    assert.deepEqual(answers.slice(0, 3).map(row => row.result), [{ decision: 'accept' }, { decision: 'accept' }, { permissions: { network: { enabled: true } }, scope: 'turn' }]);
-    assert.equal(answers[3].result.answers.pick.answers[0], 'confirmed');
-  } finally { await fx.cleanup(); }
-});
-
-test('standalone consultation cancellation interrupts only its temporary session', async () => {
-  const fx = await fixture('hang');
-  try {
-    let ready!: () => void;
-    const running = new Promise<void>(resolve => { ready = resolve; });
-    const controller = new AbortController();
-    const result = fx.client.consult({ cwd: fx.directory, prompt: 'wait', signal: controller.signal, onProgress: ready });
-    const rejected = assert.rejects(result, /咨询已取消或超时/);
-    await running;
-    controller.abort();
-    await rejected;
-    const interrupts = (await fx.trace()).filter(row => row.method === 'turn/interrupt');
-    assert.deepEqual(interrupts.map(row => row.params), [{ threadId: 'new-thread', turnId: 'turn-1' }]);
-  } finally { await fx.cleanup(); }
-});
-
 test('process exits and foreign writer locks fail clearly and release local ownership', async () => {
   for (const [scenario, pattern] of [['crash', /进程已退出/], ['busy', /桌面回复结束不代表已释放/], ['active-writer', /桌面回复结束不代表已释放/]] as const) {
     const fx = await fixture(scenario);
@@ -148,7 +110,10 @@ test('status, models and paginated desktop history use read-only requests withou
     assert.deepEqual(await fx.client.status(), { available: true, version: 'fake-codex/1', authenticated: true });
     assert.deepEqual(await fx.client.models(), [{ id: 'test-model', name: 'Test Model', efforts: ['high'], defaultEffort: 'high' }]);
     const history = await fx.client.history('desktop');
-    assert.deepEqual(history.map(message => [message.role, message.text]), [['user', 'Hello'], ['assistant', 'Hello back']]);
+    assert.deepEqual(history.map(message => [message.role, message.text]), [['user', 'Hello'], ['assistant', 'working'], ['assistant', 'Hello back']]);
+    assert.deepEqual(history.filter(message => message.role === 'assistant').map(message => [message.id, message.turnId, message.phase]), [
+      ['history-progress', 'history-turn', 'commentary'], ['history-final', 'history-turn', 'final_answer'],
+    ]);
     assert.equal((await fx.trace()).some(row => row.method === 'thread/resume' || row.method === 'thread/start'), false);
   } finally { await fx.cleanup(); }
 });
@@ -180,6 +145,32 @@ test('standalone preparation failure is not submitted and a lost mutation stays 
       }), lost ? /进程已退出/ : /context unavailable/);
       assert.deepEqual(states, lost ? ['submitting', 'uncertain'] : []);
       assert.equal((await fx.trace()).filter(row => row.method === 'turn/start').length, lost ? 1 : 0);
+    } finally { await fx.cleanup(); }
+  });
+});
+
+test('standalone process options follow app-server for ordinary turns', async t => {
+  const overrides = [
+    '-c', 'mcp_servers.feishu_completion.command="C:\\Program Files\\nodejs\\node.exe"',
+    '-c', 'mcp_servers.feishu_completion.enabled_tools=["send_message_to_feishu"]',
+    '-c', 'mcp_servers.feishu_completion.env.FEISHU_CODEX_MCP_MODE="local-room"',
+  ];
+  for (const appServerArgs of [undefined, overrides]) await t.test(appServerArgs ? 'local process overrides' : 'unchanged defaults', async () => {
+    const fx = await fixture('early', appServerArgs);
+    try {
+      await fx.client.run({ cwd: fx.directory, prompt: 'ordinary source turn' });
+      const rows = await fx.trace();
+      const spawns = rows.filter(row => row.argv);
+      assert.equal(spawns.length, 1);
+      for (const spawn of spawns) {
+        assert.deepEqual(spawn.argv, ['app-server', '--stdio', ...(appServerArgs ?? []),
+          '-c', 'sandbox_mode="danger-full-access"', '-c', 'approval_policy="never"']);
+        assert.equal(spawn.codexHome, fx.directory);
+      }
+      for (const row of rows.filter(row => row.method === 'turn/start')) {
+        assert.equal(row.params.approvalPolicy, 'never');
+        assert.deepEqual(row.params.sandboxPolicy, { type: 'dangerFullAccess' });
+      }
     } finally { await fx.cleanup(); }
   });
 });

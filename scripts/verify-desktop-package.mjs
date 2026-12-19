@@ -32,8 +32,9 @@ export async function verifyDesktopPackage(resources) {
   const product = path.join(resources, 'product');
   const skill = 'skills/feishu-codex/SKILL.md';
   if (digest(await fs.readFile(path.join(sourceRoot, skill))) !== digest(await fs.readFile(path.join(product, skill)))) throw new Error('安装包内置 Skill 缺失或不完整。');
-  const hermesLauncher = 'scripts/hermes-runtime.py';
-  if (digest(await fs.readFile(path.join(sourceRoot, hermesLauncher))) !== digest(await fs.readFile(path.join(product, hermesLauncher)))) throw new Error('安装包 Hermes 启动组件缺失或不完整。');
+  for (const file of ['scripts/hermes-runtime.py','skills/feishu-codex-hermes','build/server/hermes.js','build/server/group-consult.js','build/server/local-rooms.js']) {
+    if (await fs.stat(path.join(product, file)).then(() => true, () => false)) throw new Error('安装包仍包含旧模块 ' + file);
+  }
   for (const entry of ['desktop/playwright-mcp.mjs', 'scripts/playwright-mcp.mjs']) {
     if (digest(await fs.readFile(path.join(sourceRoot, entry))) !== digest(await fs.readFile(path.join(product, entry)))) throw new Error(`安装包浏览器组件缺失或不完整：${entry}`);
   }

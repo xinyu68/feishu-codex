@@ -173,13 +173,18 @@ function text(value: unknown): string { return typeof value === 'string' ? value
 function asRecord(value: unknown): Row { return value && typeof value === 'object' ? value as Row : {}; }
 function preview(value: string): string { return value.replace(/\s+/g, ' ').trim().slice(0, 180); }
 
+/** History marker only. The sender and role displayed in a group header are not proof of identity. */
+export function hasFeishuHeader(value: string): boolean {
+  return value.startsWith('【飞书消息】') || value.startsWith('【飞书群聊 · ');
+}
+
 /** Presentation only: never rewrite the original Codex rollout or its database. */
 export function cleanBridgeText(input: string): string {
   let value = isBridgePreamble(input)
     ? input.replace(/\r?\n\r?\n<feishu_group_consultation>[^<]*<\/feishu_group_consultation>\s*$/, '') : input;
   value = value.replace(/\r?\n\r?\n<feishu_group_context>[\s\S]*?<\/feishu_group_context>\s*$/, '')
     .replace(/\r?\n\r?\n<feishu_group_collaboration>[\s\S]*?<\/feishu_group_collaboration>\s*$/, '').trim();
-  if (/^(?:【(?:飞书消息|本地预览)】|This message (?:arrived through Feishu \(Lark\)\.|is a local preview of a Feishu conversation\.))/.test(value)) {
+  if (hasFeishuHeader(value) || /^(?:【本地预览】|This message (?:arrived through Feishu \(Lark\)\.|is a local preview of a Feishu conversation\.))/.test(value)) {
     const separator = /\r?\n\s*\r?\n/.exec(value);
     value = separator ? value.slice(separator.index + separator[0].length).trim() : '';
   } else if (isBridgePreamble(value)) {
@@ -198,7 +203,7 @@ export function cleanBridgeText(input: string): string {
 }
 
 function isBridgePreamble(value: string): boolean {
-  return /^(?:【(?:飞书消息|本地预览)】|This message arrived through (?:Feishu \(Lark\)|WeChat|WeCom|Web)|This message is a local preview of a Feishu conversation|WeChat bridge rule:|\[codex-weixin-private-knowledge\])/.test(value);
+  return hasFeishuHeader(value) || /^(?:【本地预览】|This message arrived through (?:Feishu \(Lark\)|WeChat|WeCom|Web)|This message is a local preview of a Feishu conversation|WeChat bridge rule:|\[codex-weixin-private-knowledge\])/.test(value);
 }
 
 function extractUserTexts(content: string): string[] {

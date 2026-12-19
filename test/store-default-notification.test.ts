@@ -7,9 +7,9 @@ import { Store } from '../src/store.js';
 import { conversationKey } from '../src/routing.js';
 
 const appA = 'cli_1234567890abcdef';
-const appB = 'cli_abcdef0123456789';
+const appB = appA;
 const targetA = { chatId: 'oc_a', actorId: 'ou_a', botAppId: appA };
-const targetB = { chatId: conversationKey('product', 'oc_b'), actorId: 'ou_b', botAppId: appB };
+const targetB = { chatId: conversationKey('default', 'oc_b'), actorId: 'ou_b', botAppId: appB };
 
 function fixture(t: test.TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'store-default-notification-'));
@@ -22,12 +22,12 @@ function savedConfig(store: Store) {
 }
 
 function makeDefaultAvailable(store: Store) {
-  store.saveConfig({ appId: appA, appSecret: 'fixture-a', allowedActors: ['ou_a'] });
+  store.saveConfig({ appId: appA, appSecret: 'fixture-a', allowedActors: [...store.config.allowedActors,'ou_a'] });
   store.conversation(targetA.chatId, targetA.actorId, store.dir, 'p2p');
 }
 
 function makeProductAvailable(store: Store) {
-  store.saveBot('product', { name: '产品经理', appId: appB, appSecret: 'fixture-b', allowedActors: ['ou_b'] });
+  store.saveBot('default', { name: '产品经理', appId: appB, appSecret: 'fixture-b', allowedActors: [...store.config.allowedActors,'ou_b'] });
   store.conversation(targetB.chatId, targetB.actorId, store.dir, 'p2p');
 }
 
@@ -66,7 +66,7 @@ for (const order of [
   });
 }
 
-test('the first eligible robot stays the default when other robots become available', t => {
+test('the first eligible account stays the default when other accounts become available', t => {
   const store = fixture(t);
   makeProductAvailable(store);
   assert.deepEqual(store.config.desktopNotificationTarget, targetB, 'the legacy default bot ID has no routing priority');
@@ -81,22 +81,21 @@ test('an explicit clear remains cleared through setup, restart, and candidate ch
   store.saveConfig({ desktopNotificationTarget: null });
   makeDefaultAvailable(store);
   makeProductAvailable(store);
-  store.authorize('ou_b', false, 'product');
+  store.authorize('ou_b', false, 'default');
   assert.equal(store.notificationTargets().length, 1);
   assert.equal(store.config.desktopNotificationTarget, null);
   assert.equal(new Store(store.dir).config.desktopNotificationTarget, null);
 });
 
-test('revocation and app replacement retain the pinned identity; deletion clears it without selecting another recipient', t => {
-  for (const change of ['revoke', 'app-id', 'remove']) {
+test('revocation and app replacement retain the pinned identity', t => {
+  for (const change of ['revoke','app-id']) {
     const store = fixture(t);
     makeProductAvailable(store);
     makeDefaultAvailable(store);
-    if (change === 'revoke') store.authorize('ou_b', false, 'product');
-    else if (change === 'app-id') store.saveBot('product', { appId: 'cli_1111111111111111' });
-    else store.removeBot('product');
-    assert.deepEqual(store.config.desktopNotificationTarget, change === 'remove' ? null : targetB, change);
-    assert.deepEqual(new Store(store.dir).config.desktopNotificationTarget, change === 'remove' ? null : targetB, change);
+    if (change === 'revoke') store.authorize('ou_b', false, 'default');
+    else if (change === 'app-id') store.saveBot('default', { appId: 'cli_1111111111111111' });
+    assert.deepEqual(store.config.desktopNotificationTarget, targetB, change);
+    assert.deepEqual(new Store(store.dir).config.desktopNotificationTarget, targetB, change);
   }
 });
 
@@ -126,7 +125,7 @@ test('candidate discovery and hypothetical config validation never initialize or
   store.conversation('oc_a', 'ou_a', store.dir, 'p2p');
   const configBefore = fs.readFileSync(path.join(store.dir, 'config.json'), 'utf8');
   assert.deepEqual(store.notificationTargets(), []);
-  const candidates = store.notificationTargets({ ...store.config, allowedActors: ['ou_a'] });
+  const candidates = store.notificationTargets({ ...store.config, allowedActors: [...store.config.allowedActors,'ou_a'] });
   assert.equal(candidates.length, 1);
   assert.equal(store.config.desktopNotificationTarget, undefined);
   assert.equal(fs.readFileSync(path.join(store.dir, 'config.json'), 'utf8'), configBefore);
@@ -134,7 +133,7 @@ test('candidate discovery and hypothetical config validation never initialize or
 
 test('group, local preview, incomplete credentials, and missing private actor never become defaults', t => {
   const store = fixture(t);
-  store.saveConfig({ appId: appA, allowedActors: ['ou_a'], allowedGroups: ['oc_group'] });
+  store.saveConfig({ appId: appA, allowedActors: [...store.config.allowedActors,'ou_a'], allowedGroups: ['oc_group'] });
   store.conversation('oc_group', 'ou_a', store.dir, 'group');
   store.conversation('local-preview', 'ou_a', store.dir, 'p2p');
   store.conversation('oc_a', '', store.dir, 'p2p');
@@ -144,40 +143,4 @@ test('group, local preview, incomplete credentials, and missing private actor ne
   store.save();
   assert.deepEqual(store.config.desktopNotificationTarget, targetA);
   assert.deepEqual(savedConfig(store).desktopNotificationTarget, targetA);
-});
-
-test('Codex and Hermes independently pin their first authorized private recipient', t => {
-  const store = fixture(t);
-  makeDefaultAvailable(store);
-  const first = { chatId: conversationKey('h1', 'oc_h1'), actorId: 'ou_h1', botAppId: 'cli_h1' };
-  const second = { chatId: conversationKey('h2', 'oc_h2'), actorId: 'ou_h2', botAppId: 'cli_h2' };
-  for (const [id, target] of [['h1', first], ['h2', second]] as const) {
-    store.saveBot(id, { name: id, engine: 'hermes', appId: target.botAppId, appSecret: 'fixture', enabled: true, allowedActors: [target.actorId] });
-    store.conversation(target.chatId, target.actorId, store.dir, 'p2p');
-  }
-  assert.deepEqual(store.config.desktopNotificationTarget, targetA);
-  assert.deepEqual(store.config.hermesNotificationTarget, first);
-  store.saveConfig({ hermesNotificationTarget: second });
-  assert.deepEqual(new Store(store.dir).config.hermesNotificationTarget, second);
-  store.removeBot('h2');
-  assert.equal(store.config.hermesNotificationTarget, null);
-  assert.deepEqual(store.config.desktopNotificationTarget, targetA);
-  assert.equal(new Store(store.dir).config.hermesNotificationTarget, null, 'remaining Hermes bot must not silently become default');
-});
-
-test('clearing, disabling or revoking either engine never changes the other default', t => {
-  const store = fixture(t); makeDefaultAvailable(store);
-  const h = { chatId: conversationKey('h1', 'oc_h1'), actorId: 'ou_h1', botAppId: 'cli_h1' };
-  store.saveBot('h1', { engine: 'hermes', appId: h.botAppId, appSecret: 'fixture', enabled: true, allowedActors: [h.actorId] });
-  store.conversation(h.chatId, h.actorId, store.dir, 'p2p');
-  store.saveBot('h1', { enabled: false });
-  assert.deepEqual(store.config.hermesNotificationTarget, h, 'temporary disconnection preserves selection');
-  store.authorize(h.actorId, false, 'h1');
-  assert.deepEqual(store.config.hermesNotificationTarget, h, 'revoked default stays visibly invalid');
-  store.saveConfig({ desktopNotificationTarget: null });
-  assert.deepEqual(store.config.hermesNotificationTarget, h);
-  store.saveConfig({ hermesNotificationTarget: null });
-  makeProductAvailable(store);
-  assert.equal(store.config.desktopNotificationTarget, null);
-  assert.equal(store.config.hermesNotificationTarget, null);
 });

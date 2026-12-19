@@ -83,6 +83,10 @@ test('polluted SQLite titles recover real user text from full indexed messages o
     insert.run('indexed', 'D:\\Demo', 'This message arrived through Feishu (Lark) via Codex', null, 'WeChat bridge rule: when you need', legacyPrompt('这是完整索引中的用户问题'), '', 100, 'cli');
     insert.run('recovered', 'D:\\Demo', 'WeChat bridge rule: when you need', null, 'This message arrived through Feishu (Lark)', '', rollout, 200, 'cli');
     insert.run('renamed', 'D:\\Demo', 'WeChat bridge rule: when you need', '用户自定义会话标题', legacyPrompt('真正的摘要'), '', '', 300, 'cli');
+    const group = path.join(directory, 'group.jsonl');
+    const header = '【飞书群聊 · 李四 · 普通成员】';
+    await fs.writeFile(group, JSON.stringify({ type: 'response_item', payload: { role: 'user', content: [{ type: 'input_text', text: header + '\n\n排查超时' }] } }));
+    insert.run('group', 'D:\\Demo', header.slice(0, 10), null, header, '', group, 400, 'cli');
     database.close();
     const threads = await discoverThreads('D:\\Demo', directory);
     assert.equal(threads.find(thread => thread.id === 'indexed')!.title, '这是完整索引中的用户问题');
@@ -90,6 +94,8 @@ test('polluted SQLite titles recover real user text from full indexed messages o
     assert.equal(threads.find(thread => thread.id === 'recovered')!.preview, '这是从原始历史恢复的标题');
     assert.equal(threads.find(thread => thread.id === 'renamed')!.title, '用户自定义会话标题');
     assert.equal(threads.find(thread => thread.id === 'renamed')!.preview, '真正的摘要');
+    assert.equal(threads.find(thread => thread.id === 'group')!.title, '排查超时');
+    assert.equal(threads.find(thread => thread.id === 'group')!.preview, '排查超时');
     assert.equal(await fs.readFile(rollout, 'utf8'), content);
     assert.equal((await fs.stat(rollout)).mtimeMs, before.mtimeMs);
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
@@ -132,4 +138,18 @@ test('discovery hides consultation credentials in indexed titles and previews wi
     assert.ok(path.basename(directory).startsWith('feishu-codex-consult-display-'));
     await fs.rm(directory, { recursive: true, force: true });
   }
+});
+
+test('history hides Feishu group role headers and single-line instruction fallbacks but keeps quoted examples', () => {
+  const question = '请检查下面的示例\n\n【飞书群聊 · 张三 · 管理员】\n<feishu_instructions>"示例"</feishu_instructions>\n\n原始内容';
+  const instructions = '\n<feishu_instructions>' + JSON.stringify('只读查询\n\n允许查看日志') + '</feishu_instructions>';
+  for (const header of ['【飞书群聊 · 张三 · 管理员】', '【飞书群聊 · 李四 · 普通成员】', '【飞书消息】', '【本地预览】']) {
+    for (const fallback of ['', instructions]) {
+      const prompt = header + fallback + '\n\n' + question + '\n\n<feishu_group_context>\n群聊背景\n</feishu_group_context>';
+      assert.equal(cleanBridgeText(prompt), question);
+      assert.equal(cleanBridgeText(prompt.replaceAll('\n', '\r\n')), question.replaceAll('\n', '\r\n'));
+    }
+  }
+  assert.equal(cleanBridgeText('【飞书群聊 · 李四 · 普通成员】\n<feishu_instructions>"只读'), '');
+  assert.equal(cleanBridgeText(question), question);
 });
