@@ -20,6 +20,9 @@ test('old, unknown and unverified runtime versions retain the legacy channel pro
     {}, { userAgent: null }, { userAgent: 158 }, { version: '0.158.0' },
     { userAgent: '' }, { userAgent: 'fake-codex/1' },
     { userAgent: 'codex_cli_rs/0.158.0 (Windows 10.0.26100; x86_64)' },
+    { userAgent: 'feishu_codex_desktop_host/0.157.9' },
+    { userAgent: 'feishu_codex_desktop_host/0.179.0-alpha.5.2' },
+    { userAgent: 'feishu_codex_desktop_host_extra/0.179.0-alpha.5.1' },
     { userAgent: 'feishu_codex/0.157.9 (Windows 10.0.26100; x86_64)' },
     { userAgent: 'feishu_codex/0.58.0 (Windows 10.0.26100; x86_64)' },
     { userAgent: 'feishu_codex/0.158.0-alpha.2.0 (Windows 10.0.26100; x86_64)' },
@@ -92,4 +95,17 @@ test('application keys stay stable across edits, role switches and different nam
   assert.equal(direct.feishu_codex_rules!.value, CHANNEL_INSTRUCTIONS);
   assert.deepEqual(Object.keys(entries({ ...message, localOnly: true })), ['feishu_codex_rules']);
   assert.deepEqual(channelContextParameters({}, true, messageChannel(message).instructions), {});
+});
+
+test('desktop host keeps group and private instructions out of the visible message', () => {
+  const runtime = { userAgent: 'feishu_codex_desktop_host/0.179.0-alpha.5.1 (Windows 10.0.19045; x86_64) unknown (feishu_codex; 0.1.0)' };
+  for (const chatType of ['group', 'p2p'] as const) {
+    const message: InboundMessage = { id: 'message', actorId: 'admin', chatId: 'chat', chatType, text: '你好' };
+    const channel = messageChannel(message, { allowedActors: ['admin'], adminId: 'admin' });
+    const { additionalContext } = channelContextParameters(runtime, true, channel.instructions);
+    assert.equal(buildPrompt(message, Boolean(additionalContext), channel), `${channel.header}\n\n你好`);
+    for (const [key, value] of Object.entries(channel.instructions)) {
+      assert.deepEqual(additionalContext?.['feishu_codex_' + key], { kind: 'application', value });
+    }
+  }
 });

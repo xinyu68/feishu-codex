@@ -67,7 +67,7 @@ export function messageChannel(message: InboundMessage, config: Partial<BridgeCo
 /** Conservatively gate the protocol extension; unknown or older runtimes retain the full message header. */
 export function supportsChannelContext(initialized: Record<string, unknown>): boolean {
   const agent = typeof initialized.userAgent === 'string' ? initialized.userAgent : '';
-  const version = /^feishu_codex\/(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?=[\s(]|$)/.exec(agent);
+  const version = /^feishu_codex(?:_desktop_host)?\/(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?=[\s(]|$)/.exec(agent);
   if (!version) return false;
   const [, majorText, minorText, patchText, prerelease] = version;
   const major = Number(majorText), minor = Number(minorText), patch = Number(patchText);
