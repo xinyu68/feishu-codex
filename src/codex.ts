@@ -270,11 +270,10 @@ export class CodexClient implements CodexRuntime {
         }
       } finally { this.loadedWatchBusy = false; }
     };
-    await poll();
-    // The shared runtime may be restarting; a failed background read must not
-    // become an unhandled rejection that takes down the Feishu bridge too.
+    // The bridge can start before Codex. Arm retries even if the first read fails.
     this.loadedWatchTimer = setInterval(() => { void poll().catch(() => {}); }, this.options.loadedWatchIntervalMs ?? 2_000);
     this.loadedWatchTimer.unref();
+    await poll().catch(() => console.warn('首次读取桌面会话失败，通知监听将自动重试。'));
   }
 
   constructor(private readonly options: CodexClientOptions = {}) {

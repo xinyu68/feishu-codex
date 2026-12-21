@@ -500,6 +500,27 @@ test('notification publisher stays pinned when a watcher joins and resets once o
  }finally{await fx.cleanup();}
 });
 
+test('desktop notifications subscribe after the first loaded-thread probe fails at startup', { timeout: 6_000 }, async () => {
+  const fx = await fixture();
+  const resumed = deferred();
+  let reads = 0;
+  fx.status.set('desktop', 'idle');
+  fx.onLoaded = (socket, message) => {
+    if (++reads === 1) { socket.terminate(); return; }
+    fx.reply(socket, message, { data: ['desktop'], nextCursor: null });
+  };
+  fx.onResume = (_socket, message) => {
+    if (message.params?.threadId === 'desktop') resumed.resolve();
+    return false;
+  };
+  try {
+    await fx.client.watchLoaded();
+    await resumed.promise;
+    assert.equal(reads, 2);
+    assert.equal(fx.received.some(row => row.message.method === 'turn/start'), false);
+  } finally { await fx.cleanup(); }
+});
+
 test('background loaded-thread polling survives an unavailable runtime and retries', { timeout: 6_000 }, async () => {
  const fx=await fixture(); let reads=0; const recovered=deferred();
  fx.onLoaded=(socket,message)=>{
