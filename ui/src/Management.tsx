@@ -99,15 +99,17 @@ function Entry({state, post, save, id, group, recent}: SettingsProps & {
     })) await post('groups', {chatId: id, allow: !enabled});
   };
   const grant = async (allow: boolean, setup = false) => {
-    if (!allow || setup) {
-      const action = setup ? '设为管理员' : enabled ? '撤销授权' : '拒绝申请';
-      if (!await ask({
-        title: action + '？', confirm: '确认' + (setup ? '设置' : enabled ? '撤销' : '拒绝'), danger: !allow,
-        message: setup ? '允许「' + name + '」私聊，并将其设为机器人管理员和默认通知接收人。'
-          : '「' + name + '」将无法通过私聊使用机器人。群聊权限不受影响。'
-      })) return;
-    }
-    await post('actors', {actorId: id, allow, setup});
+    const confirmed = await ask(allow ? {
+      title: '允许「' + name + '」私聊' + (setup ? '并设为管理员？' : '？'),
+      message: (setup ? '该账号还将成为默认通知接收人。' : '') +
+        '群聊的只读限制不适用于私聊。该账号可查看 Codex 历史会话、读写本机文件和执行命令，可能接触你的隐私。请只授权你完全信任的人。',
+      confirm: setup ? '确认设置' : '确认授权', danger: true
+    } : {
+      title: enabled ? '撤销授权？' : '拒绝申请？',
+      message: '「' + name + '」将无法通过私聊使用机器人。群聊权限不受影响。',
+      confirm: enabled ? '确认撤销' : '确认拒绝', danger: true
+    });
+    if (confirmed) await post('actors', {actorId: id, allow, setup});
   };
   const reset = async () => {
     if (!session || session.busy) return;

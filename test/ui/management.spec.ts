@@ -134,7 +134,7 @@ test('record filters and detail use names, protect raw ids and collapse diagnost
   await expect(page.getByLabel('发起人',{exact:true})).toHaveValue('ou_secret');
 });
 
-test('private account menus transfer and clear admin without changing the notification recipient', async ({page})=>{
+test('private accounts warn before granting access and keep notification settings across admin changes', async ({page})=>{
   const config={
     appId:'cli_0123456789abcdef',hasSecret:true,enabled:true,
     allowedActors:['ou_one','ou_old','ou_new'],adminId:'ou_old',
@@ -148,6 +148,10 @@ test('private account menus transfer and clear admin without changing the notifi
   const writes:object[]=[];
   await page.route('**/api/**',async route=>{
     const path=new URL(route.request().url()).pathname;
+    if(path==='/api/actors'){
+      writes.push(route.request().postDataJSON());
+      return route.fulfill({json:{ok:true}});
+    }
     if(path==='/api/config'){
       const patch=route.request().postDataJSON();
       writes.push(patch);
@@ -164,7 +168,13 @@ test('private account menus transfer and clear admin without changing the notifi
   await expect(rows.locator('strong')).toHaveText(['小周','小王','小李','小林']);
   await button('小周的更多操作').click();
   await expect(button('设为管理员')).toHaveCount(0);
-  await page.keyboard.press('Escape');
+  await button('允许私聊').click();
+  const warning=page.getByRole('dialog',{name:'允许「小周」私聊？'});
+  await expect(warning).toContainText('群聊的只读限制不适用于私聊');
+  await expect(warning).toContainText('Codex 历史会话、读写本机文件和执行命令');
+  await button('取消').click();
+  await expect(warning).toHaveCount(0);
+  expect(writes).toEqual([]);
 
   const search=page.getByRole('searchbox');
   await search.fill('小林');
@@ -187,4 +197,16 @@ test('private account menus transfer and clear admin without changing the notifi
   await expect(rows.filter({hasText:'小王'})).toContainText('默认通知接收人');
   await expect(rows.filter({hasText:'小林'})).toContainText('已授权');
   expect(writes).toEqual([{adminId:'ou_new'},{adminId:''}]);
+
+  await rows.filter({hasText:'小周'}).click();
+  await button('设为管理员并接收通知').click();
+  const setup=page.getByRole('dialog',{name:'允许「小周」私聊并设为管理员？'});
+  await expect(setup).toContainText('默认通知接收人');
+  await expect(setup).toContainText('可能接触你的隐私');
+  await page.keyboard.press('Escape');
+  await button('允许私聊').click();
+  await expect(warning).toBeVisible();
+  expect(writes).toHaveLength(2);
+  await button('确认授权').click();
+  await expect.poll(()=>writes.slice(2)).toEqual([{actorId:'ou_wait',allow:true,setup:false}]);
 });
