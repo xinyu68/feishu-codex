@@ -74,7 +74,7 @@ function startupView(state) {
     };
   }
   if (launch?.state === 'error') {
-    const canOpen = desktop?.mode === 'shared' || (state.canWrite && runtime?.state === 'ready' && bridge?.state === 'ready');
+    const canOpen = desktop?.mode === 'closed' || desktop?.mode === 'shared' || (state.canWrite && runtime?.state === 'ready' && bridge?.state === 'ready');
     return canOpen
       ? { title: '未能打开 Codex', message: launch.message, action: 'openCodex', desktop: true }
       : { title: '暂时无法连接', message: reason || launch.message, action: 'retry' };

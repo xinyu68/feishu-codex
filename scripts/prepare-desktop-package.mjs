@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { verifyInstallerHelpers } from './verify-desktop-package.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -9,6 +9,9 @@ const stage = path.join(root, '.desktop-package');
 const product = path.join(stage, 'product');
 if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('请在 Windows x64 上构建安装包。');
 await verifyInstallerHelpers(root);
+const compiler = path.join(process.env.SystemRoot,'Microsoft.NET','Framework64','v4.0.30319','csc.exe');
+execFileSync(compiler,['/nologo','/target:exe','/optimize+','/out:' + path.join(root, 'desktop', 'feishu-codex-link.exe'), path.join(root, 'scripts', 'DesktopLink.cs')],
+  {cwd:root,windowsHide:true,stdio:'inherit'});
 for (const file of ['build/server/server.js', 'build/ui/index.html', 'desktop/main.mjs', 'desktop/host.mjs']) {
   await fs.access(path.join(root, file));
 }
@@ -25,7 +28,10 @@ for (const folder of ['build/server', 'build/ui', 'desktop', 'scripts', 'skills'
         const source = path.join(root, 'src', relative.slice('build/server/'.length, -3) + '.ts');
         return fs.access(source).then(() => true, () => false);
       }
-      return !['scripts/takeover.ps1', 'scripts/rollback.ps1', 'scripts/verify-hermes-uninstall.mjs'].includes(relative);
+      if (relative.startsWith('scripts/')) {
+        return /^scripts\/(desktop-[\w-]+\.(?:ps1|vbs|mjs)|launch-native\.(?:ps1|vbs)|shared-codex\.ps1|(?:install|remove)-bundled-skill\.mjs|import-legacy\.mjs)$/.test(relative);
+      }
+      return true;
     },
   });
 }

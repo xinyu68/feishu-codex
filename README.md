@@ -23,7 +23,7 @@
 
 > Continue your local Codex conversations from Feishu. Review progress on your phone and pick up the same thread on Windows.
 
-已安装旧版的用户可以在应用内点击「检查更新」。[查看 v1.0.15 的变化](CHANGELOG.md#1015--2026-12-21)。以下截图使用演示数据。
+已安装旧版的用户可以在应用内点击「检查更新」。[查看 v1.0.16 的变化](CHANGELOG.md#1016--2026-12-22)。以下截图使用演示数据。
 
 ![运行记录，按群聊、发起人或任务内容查找，并查看耗时和结果](docs/images/records.png)
 
@@ -56,9 +56,9 @@
 2. 按[配置指南](docs/getting-started.md)在飞书开放平台创建自建应用，启用机器人和长连接。仅需私聊时，可复制「基础私聊」权限配置。事件和卡片回调需单独设置。
 3. 在 Feishu Codex 填入 App ID 和 App Secret。连接后到「应用设置 → 飞书连接 → 机器人配置检查」查看检测结果。修改飞书应用配置并发布新版本后，点击「重新检测」。
 4. 在飞书里私聊机器人，发一条消息。回到「访问管理 → 私聊账号」点开自己的账号，点击「允许私聊」。首次授权无需查找账号 ID。
-5. 从 Feishu Codex 打开 Codex，在飞书私聊发送 `/recent` 选择会话，或发 `/new` 后直接提问。
+5. 打开官方 Codex 和 Feishu Codex，顺序不限。在飞书私聊发送 `/recent` 选择会话，或发 `/new` 后直接提问。
 
-**看到“Codex 已打开，但尚未连接飞书”时**，先等桌面任务完成，再点「连接飞书 → 重启并连接」。这会关闭并重新打开独立启动的 Codex，已保存的会话会保留。
+**看到“Codex 已打开，但尚未连接飞书”时**，先等桌面任务完成，再点「连接飞书 → 重启并连接」。首次安装时已打开的 Codex 需要重启一次。以后可直接使用官方图标。
 
 ## 常用命令
 
@@ -92,7 +92,7 @@
 
 - **运行权限**：Codex 以当前 Windows 用户身份执行任务，默认完整本机权限、不启用 Codex 沙箱、不等待执行审批。只授权可信的账号和群，详见 [安全说明](SECURITY.md)。
 - **在线条件**：电脑需要保持开机，应用与飞书连接需要运行。睡眠或断网期间不能保证即时处理与通知。
-- **兼容范围**：目前支持 Windows x64，已在 Microsoft Store 版 Codex 上验证。桌面接续依赖 Codex 的外部 app-server 连接及 Windows 包上下文启动能力，官方客户端升级后需要复测。
+- **兼容范围**：目前支持 Windows x64，已在 Microsoft Store 版 Codex 上验证。桌面接续依赖 Codex 的本地 CLI 启动方式和 app-server 协议，官方客户端升级后需要复测。
 - **数据归属**：配置保存在本机。卸载可选清除应用数据。Codex 账号、历史和项目文件保留。原 Codex 独立入口仍可使用。
 
 Feishu Codex 是独立开源项目，与 OpenAI、飞书及其所属公司无隶属或官方合作关系。

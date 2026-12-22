@@ -91,7 +91,7 @@ test('unreadable or invalid ownership cannot be reported as a clean forced exit'
   try {
     await atomicJson(path.join(dataDir, 'desktop/deployment.json'), { productRoot: root });
     for (const contents of ['{', '{"pid": 123}']) {
-      await fs.writeFile(path.join(dataDir, 'desktop/runtime-identity.json'), contents);
+      await fs.writeFile(path.join(dataDir, 'desktop/bridge-identity.json'), contents);
       await assert.rejects(forceQuitOwnedServices({ root, dataDir, run: () => assert.fail('unexpected cleanup') }),
         error => error instanceof SyntaxError || /进程归属/.test(error.message));
     }

@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [string]$WsUrl,
+    [string]$EntryPath,
 
     [Parameter(Mandatory = $true)]
     [string]$ResultPath
@@ -53,15 +53,12 @@ $resultPathValidated = $false
 $pidFile = $null
 
 try {
-    if ($WsUrl -notmatch '\Aws://127\.0\.0\.1:([0-9]{1,5})/?\z' -or [int]$Matches[1] -lt 1024 -or [int]$Matches[1] -gt 65535) {
-        throw '共享模式的 WsUrl 必须为 ws://127.0.0.1:<1024-65535>，不能包含账号密码、路径、查询参数或片段。'
-    }
+    if (!(Test-Path -LiteralPath $EntryPath -PathType Leaf)) { throw 'Codex 启动组件缺失，请重新打开 Feishu Codex。' }
     $ResultPath = Get-AbsolutePath $ResultPath 'ResultPath'
-    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ResultPath))
     $resultPathValidated = $true
     Assert-CodexClosed
 
-    $helper = Join-Path $PSScriptRoot 'launch-packaged-shared.vbs'
+    $helper = Join-Path $PSScriptRoot 'launch-native.vbs'
     if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw '无窗口启动组件缺失，请重新安装 Feishu Codex。' }
     $package = Get-AppxPackage -Name OpenAI.Codex | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
     if (-not $package) { throw '未找到已安装的商店版 Codex（OpenAI.Codex）。' }
@@ -78,7 +75,7 @@ try {
     Write-LaunchJson $ResultPath $report
     $pidFile = Join-Path ([IO.Path]::GetTempPath()) ('feishu-codex-launch-' + [Guid]::NewGuid().ToString('N') + '.txt')
     $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
-    $arguments = '//B //NoLogo "' + $helper + '" "' + $executable + '" "' + $WsUrl + '" "' + $pidFile + '"'
+    $arguments = '//B //NoLogo "' + $helper + '" "' + $executable + '" "' + $EntryPath + '" "' + $pidFile + '"'
     Invoke-CommandInDesktopPackage -PackageFamilyName $package.PackageFamilyName -AppId $application[0].Id -Command $wscript -Args $arguments -PreventBreakaway | Out-Null
 
     $deadline = [DateTime]::UtcNow.AddSeconds(30)

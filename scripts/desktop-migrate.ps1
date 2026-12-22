@@ -226,13 +226,10 @@ try {
     [Environment]::SetEnvironmentVariable('CODEX_APP_SERVER_WS_URL', $null, 'User')
     Send-DesktopEnvironmentChanged
     if ($null -ne $env:CODEX_APP_SERVER_WS_URL) { Remove-Item Env:CODEX_APP_SERVER_WS_URL -ErrorAction SilentlyContinue }
-    $runtime.mode = 'shared'
-    if (-not $runtime.wsUrl) { $runtime | Add-Member -NotePropertyName wsUrl -NotePropertyValue $wsUrl -Force }
-    Write-CodexRuntimeJson (Join-Path $DataDir 'runtime.json') $runtime
     # Restore the saved connection preference after temporarily closing input.
     if (Test-Path -LiteralPath (Join-Path $backup 'config.json')) { Copy-Item -LiteralPath (Join-Path $backup 'config.json') -Destination (Join-Path $DataDir 'config.json') -Force }
     Write-CodexRuntimeJson (Join-Path $DataDir 'desktop\deployment.json') @{ version = 1; state = 'active'; productRoot = $ProductRoot; backup = $backup; installedAt = [DateTime]::UtcNow.ToString('o') }
-    Write-MigrationStatus 'migrating' 'starting_new' '正在启动新的共享后台和飞书服务。'
+    Write-MigrationStatus 'migrating' 'starting_new' '正在启动飞书服务。'
     & (Join-Path $PSScriptRoot 'desktop-register.ps1') -ProductRoot $ProductRoot -NodePath $NodePath -DataDir $DataDir
     & (Join-Path $PSScriptRoot 'desktop-start.ps1') -ProductRoot $ProductRoot -NodePath $NodePath -DataDir $DataDir
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
@@ -241,17 +238,17 @@ try {
         Write-MigrationStatus 'migrating' 'verifying' '正在验证新后台连接，最长等待 90 秒。'
         try {
             $status = Invoke-RestMethod -Uri 'http://127.0.0.1:18792/status' -TimeoutSec 3
-            if ($status.runtime.state -eq 'ready' -and $status.bridge.state -eq 'ready') { $ready = $true; break }
+            if ($status.nativeDesktop -and $status.state -ne 'error' -and $status.bridge.state -eq 'ready') { $ready = $true; break }
         } catch { }
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $deadline)
     if (-not $ready) { throw '90 秒内新后台未就绪，将恢复旧服务。' }
     $manifest.status = 'complete'; Write-CodexRuntimeJson (Join-Path $backup 'manifest.json') $manifest
     $completed = $true
-    Write-MigrationStatus 'succeeded' 'complete' '接管完成。工作台即将打开；之后可点击“打开 Codex”启动共享模式。'
+    Write-MigrationStatus 'succeeded' 'complete' '接管完成。打开官方 Codex 后将自动连接。'
     Write-Host ''
     Write-Host '接管完成。请返回 Feishu Codex 工作台，点击“打开 Codex”。' -ForegroundColor Green
-    Write-Host '旧图标：独立 Codex。新图标：飞书工作台，关闭窗口后留在托盘。'
+    Write-Host '两个应用可以按任意顺序打开。'
     Write-Host '两个旧的登录自启任务已禁用。新后台仅随新应用启动。'
     Write-Host '如需回退：运行此目录中的 desktop-rollback.ps1，并填写上面的备份路径。'
 } catch {

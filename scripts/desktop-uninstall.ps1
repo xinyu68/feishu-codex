@@ -235,6 +235,8 @@ try {
         Write-UninstallLog '已移除本安装的后台计划任务。'
     }
     if ($Phase -eq 'Cleanup') {
+        $linkSetup = Join-Path $PSScriptRoot 'desktop-link.ps1'
+        if (Test-Path -LiteralPath $linkSetup) { & $linkSetup -Mode Restore -Root $productRoot -DataDir $DataDir }
         $runKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $true)
         try {
             if ($runKey) {

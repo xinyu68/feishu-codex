@@ -13,7 +13,7 @@ function Write-InspectionStage([string]$Stage) {
 
 function Get-DesktopInspection([string]$PortText, [string]$ProcessIdText) {
     Write-InspectionStage 'processes'
-    $filter = "Name = 'ChatGPT.exe' OR Name = 'Codex.exe' OR Name = 'node.exe'"
+    $filter = "Name = 'ChatGPT.exe' OR Name = 'Codex.exe' OR Name = 'node.exe' OR Name = 'feishu-codex-link.exe'"
     if ($ProcessIdText) {
         foreach ($value in $ProcessIdText.Split(',')) {
             $processNumber = [uint32]$value
@@ -35,6 +35,22 @@ function Get-DesktopInspection([string]$PortText, [string]$ProcessIdText) {
     $desktopRoots = @($processes | Where-Object {
         $_.exe -match '(?i)[\\/]WindowsApps[\\/]OpenAI\.Codex_[^\\/]+[\\/]app[\\/](?:ChatGPT|Codex)\.exe$' -and $_.commandLine -notmatch '(?i)(?:^|\s|"|\x27)--type(?:=|\s)'
     })
+    $desktopExit = $null
+    if ($script:observedRoot) {
+        try {
+            if ($script:observedRoot.HasExited) {
+                $desktopExit = @{pid=$script:observedRoot.Id;code=$script:observedRoot.ExitCode}
+                $script:observedRoot.Dispose()
+                $script:observedRoot = $null
+            }
+        } catch { $script:observedRoot = $null }
+    }
+    if ($desktopRoots.Count -eq 1 -and !$script:observedRoot) {
+        try {
+            $script:observedRoot = Get-Process -Id $desktopRoots[0].pid -ErrorAction Stop
+            $null = $script:observedRoot.Handle
+        } catch { $script:observedRoot = $null }
+    }
     $unknown = @($processes | Where-Object { $_.name -ieq 'ChatGPT.exe' -and -not $_.exe }).Count -gt 0
     $portNumbers = @($PortText.Split(',') | ForEach-Object { $number = [int]$_; if ($number -lt 1024 -or $number -gt 65535) { throw '端口超出允许范围。' }; $number })
     Write-InspectionStage 'connections'
@@ -62,7 +78,7 @@ function Get-DesktopInspection([string]$PortText, [string]$ProcessIdText) {
         } catch { }
         $script:packageCheckedAt = [DateTime]::UtcNow
     }
-    return @{ processes = $processes; desktopRoots = $desktopRoots; unknownDesktop = $unknown; connections = $connections; desktopPackagePath = $script:desktopPackagePath; desktopRuntimePath = $script:desktopRuntimePath; nativeCodexPath = $(if ($binaries.Count) { $binaries[0].FullName } else { $null }); mcpNodePath = $(if ($mcpBinaries.Count) { $mcpBinaries[0].FullName } else { $null }) }
+    return @{ desktopExit = $desktopExit; processes = $processes; desktopRoots = $desktopRoots; unknownDesktop = $unknown; connections = $connections; desktopPackagePath = $script:desktopPackagePath; desktopRuntimePath = $script:desktopRuntimePath; nativeCodexPath = $(if ($binaries.Count) { $binaries[0].FullName } else { $null }); mcpNodePath = $(if ($mcpBinaries.Count) { $mcpBinaries[0].FullName } else { $null }) }
 }
 
 if ($Server) {

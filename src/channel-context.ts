@@ -2,7 +2,7 @@ import type { BridgeConfig, ChannelInstructions, InboundMessage } from './types.
 
 export const INSTRUCTION_DEFAULTS = {
   commonInstructions: [
-    '正常回复会自动转发到原聊天，不要重复发送或登记本轮完成通知。需要操作浏览器时优先使用 feishu_browser_auto，用户指定工具时按其要求执行。',
+    '正常回复会自动转发到原聊天，不要重复发送或登记本轮完成通知。需要操作浏览器时优先使用官方浏览器工具，用户指定工具时按其要求执行。',
     '只有用户明确要求另发消息、通知或成品文件时才使用飞书主动发送工具。',
   ].join('\n'),
   privateRoleInstructions: '',
@@ -64,23 +64,28 @@ export function messageChannel(message: InboundMessage, config: Partial<BridgeCo
   } };
 }
 
-/** Conservatively gate the protocol extension; unknown or older runtimes retain the full message header. */
-export function supportsChannelContext(initialized: Record<string, unknown>): boolean {
-  const agent = typeof initialized.userAgent === 'string' ? initialized.userAgent : '';
-  const version = /^feishu_codex(?:_desktop_host)?\/(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?=[\s(]|$)/.exec(agent);
-  if (!version) return false;
-  const [, majorText, minorText, patchText, prerelease] = version;
-  const major = Number(majorText), minor = Number(minorText), patch = Number(patchText);
-  // Verified native builds with turn/start and turn/steer application context.
-  if (prerelease) return major === 0 && patch === 0 && (
-    (minor === 158 && prerelease === 'alpha.2.1') || (minor === 179 && prerelease === 'alpha.5.1'));
-  return major > 0 || (major === 0 && minor >= 158);
+/** Check one generated input schema for application fragments with string values. */
+export function supportsChannelContext(schema: unknown): boolean {
+  const object = (value: unknown) => value && typeof value === 'object'
+    ? value as Record<string, unknown> : {};
+  const root = object(schema);
+  function resolve(value: unknown) {
+    const ref = object(value).$ref;
+    if (typeof ref !== 'string' || !ref.startsWith('#/')) return object(value);
+    return object(ref.slice(2).split('/').reduce<unknown>((node, key) => object(node)[key], root));
+  }
+  const context = resolve(object(root.properties).additionalContext);
+  const entry = resolve(context.additionalProperties);
+  const fields = object(entry.properties);
+  const kinds = resolve(fields.kind).enum;
+  return Array.isArray(kinds) && kinds.includes('application') && resolve(fields.value).type === 'string'
+    && (!Array.isArray(entry.required) || entry.required.every(key => key === 'kind' || key === 'value'));
 }
 
-export function channelContextParameters(initialized: Record<string, unknown>, enabled: boolean, instructions: ChannelInstructions = { rules: CHANNEL_INSTRUCTIONS }): {
+export function channelContextParameters(supported: boolean, instructions: ChannelInstructions = { rules: CHANNEL_INSTRUCTIONS }): {
   additionalContext?: Record<string, { kind: 'application'; value: string }>;
 } {
-  if (!enabled || !supportsChannelContext(initialized)) return {};
+  if (!supported) return {};
   // The protocol replaces the whole map. Stable keys let Codex append only
   // changed entries, including on resume and steer, without a bridge-side cache.
   const additionalContext: Record<string, { kind: 'application'; value: string }> = {};

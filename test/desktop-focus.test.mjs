@@ -17,9 +17,9 @@ test('launch and focus failures preserve readable Chinese without PowerShell err
     await assert.rejects(runPowerShell(path.join(root, 'scripts/desktop-focus.ps1'), ['-ProcessId', pid]),
       { message: '未找到可切换的 Codex 窗口。' });
   }
-  await assert.rejects(runPowerShell(path.join(root, 'scripts/launch-packaged-shared.ps1'),
-    ['-WsUrl', 'invalid-url', '-ResultPath', path.join(os.tmpdir(), 'unused-launch-result.json')]), error => {
-    assert.match(error.message, /^共享模式的 WsUrl 必须为/);
+  await assert.rejects(runPowerShell(path.join(root, 'scripts/launch-native.ps1'),
+    ['-EntryPath', 'missing-link.exe', '-ResultPath', path.join(os.tmpdir(), 'unused-launch-result.json')]), error => {
+    assert.match(error.message, /^Codex 启动组件缺失/);
     assert.doesNotMatch(error.message, /\uFFFD|CategoryInfo|FullyQualifiedErrorId/);
     return true;
   });

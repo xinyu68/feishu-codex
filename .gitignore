@@ -1,4 +1,5 @@
 node_modules/
+/desktop/feishu-codex-link.exe
 dist/
 .data/
 *.log

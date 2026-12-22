@@ -809,3 +809,32 @@ test('first setup copies the selected application permissions without connecting
   expect(basic.tenant).not.toContain('im:message.group_msg');
   expect(basic.user ?? []).toEqual([]);
 });
+
+test('desktop compatibility errors link to settings and a new check replaces them', async ({page}) => {
+  await fixture(page);
+  let fixed = false;
+  await page.route('**/api/state', route => route.fulfill({ json: {
+    csrfToken: 'fixture-token', service: { version: 'fixture' }, connection: { status: 'connected' }, codex: { available: true },
+    config: { appId: 'cli_0123456789abcdef', hasSecret: true, enabled: true, allowedActors: [] }, pendingActors: [], logs: [],
+    compatibility: { checking: false, version: '26.1215.8310.0', checkedAt: new Date().toISOString(),
+      items: ['桌面与后台','飞书接入','隐藏指令','浏览器工具','会话与续聊'].map(title =>
+        title === '隐藏指令' && !fixed ? { title, status: 'error', detail: '无法验证隐藏指令，请重试。' }
+          : { title, status: 'ok', detail: '已就绪。' }) },
+  } }));
+  await page.route('**/api/compatibility/check', async route => {
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().headers()['x-bridge-token']).toBe('fixture-token');
+    fixed = true;
+    await route.fulfill({ json: { ok: true } });
+  });
+  await page.reload();
+  const banner = page.locator('.notice-bar').filter({hasText:'兼容性自检'});
+  await banner.getByRole('button').click();
+  await expect(page.getByText('无法验证隐藏指令，请重试。')).toBeVisible();
+  await expect(page.getByText(/Codex 26.1215.8310.0/)).toBeVisible();
+  await page.setViewportSize({width:375,height:680});
+  expect(await page.locator('.content').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.getByRole('button',{name:'重新检测 Codex 兼容性'}).click();
+  await expect(page.getByText('5 项通过')).toBeVisible();
+  await expect(page.getByText('无法验证隐藏指令，请重试。')).toHaveCount(0);
+});

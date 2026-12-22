@@ -1,4 +1,4 @@
-﻿!ifndef BUILD_UNINSTALLER
+!ifndef BUILD_UNINSTALLER
   ; NSIS uses the final component of InstallDir when returning from Browse.
   ; Setting $INSTDIR at runtime alone does not enable that native behavior.
   ; electron-builder still restores existing installations and /D overrides.
@@ -9,6 +9,7 @@
 !macro feishuSafeStop PHASE
   InitPluginsDir
   ; Embed the helper so upgrading an older build also uses the new exit checks.
+  File /oname=$PLUGINSDIR\desktop-link.ps1 "${PROJECT_DIR}\scripts\desktop-link.ps1"
   File /oname=$PLUGINSDIR\desktop-uninstall.ps1 "${PROJECT_DIR}\scripts\desktop-uninstall.ps1"
   File /oname=$PLUGINSDIR\desktop-process-tree.ps1 "${PROJECT_DIR}\scripts\desktop-process-tree.ps1"
   File /oname=$PLUGINSDIR\desktop-service-listeners.ps1 "${PROJECT_DIR}\scripts\desktop-service-listeners.ps1"
@@ -105,4 +106,16 @@
       !insertmacro feishuSafeStop ClearData
     ${EndIf}
   ${endif}
+!macroend
+
+!macro customInstall
+  ; Install the per-user launch hook even when "Run after finish" is unchecked.
+  ; Missing Codex is recoverable at the next Feishu Codex start.
+  StrCpy $R2 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +2
+    StrCpy $R2 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  nsExec::ExecToStack '"$R2" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$INSTDIR\resources\product\scripts\desktop-link.ps1" -Mode Install'
+  Pop $R0
+  Pop $R1
+  DetailPrint "Codex desktop link: $R0 $R1"
 !macroend

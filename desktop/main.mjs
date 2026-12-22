@@ -182,7 +182,7 @@ async function ownedHostPresence() {
   const saved = await readJson(path.join(directory, 'host-control.json'));
   if (saved && (!samePath(saved.root, productRoot) || !samePath(saved.dataDir, dataDir))) return { host: 'dead', children: 'dead' };
   const identity = await readJson(path.join(directory, 'host-identity.json'));
-  const records = await Promise.all(['runtime', 'bridge', 'relay'].map(name => readJson(path.join(directory, `${name}-identity.json`))));
+  const records = await Promise.all(['bridge'].map(name => readJson(path.join(directory, `${name}-identity.json`))));
   const snapshot = await inspectWindows(productRoot, [8790, 18791, 18792], [identity, ...records].filter(Boolean).map(record => record.pid));
   const host = identity ? recordedProcessState(identity, snapshot.processes)
     : snapshot.connections.some(item => item.state === 'Listen' && item.localPort === 18792) ? 'unknown' : 'dead';
@@ -245,16 +245,16 @@ async function poll() {
   }
 }
 
-function quitAll() {
+function quitAll(closeDesktop = false) {
   if (updates?.getState().phase === 'installing') return Promise.resolve({ cancelled: true });
-  if (!quitPromise) quitPromise = performQuit().finally(() => { quitPromise = null; });
+  if (!quitPromise) quitPromise = performQuit({closeDesktop}).finally(() => { quitPromise = null; });
   return quitPromise;
 }
 
 async function forceQuit() {
     const answer = await dialog.showMessageBox(window, { type: 'warning', title: '确认强制退出',
       message: '强制退出 Feishu Codex 和关联服务？',
-      detail: '将强制结束本应用的服务及关联 Codex，正在运行的任务会中断，已执行的操作不会撤销。独立启动的 Codex 会保留。',
+      detail: '仅强制结束飞书服务，正在运行的飞书任务会中断。官方 Codex 会继续运行。',
       buttons: ['强制退出', '取消'], defaultId: 1, cancelId: 1, noLink: true });
     if (answer.response !== 0) return { ok: false, cancelled: true };
     launch.cancelPending(); quitting = true;
@@ -279,7 +279,7 @@ function setQuitProgress(message) {
   publishStatus();
 }
 
-async function performQuit({ forUpdate = false } = {}) {
+async function performQuit({ forUpdate = false, closeDesktop = false } = {}) {
   try {
     launch.cancelPending();
     if (launch.inFlight) throw new Error('Codex 正在打开或切换连接，请等操作完成后再退出。');
@@ -288,19 +288,13 @@ async function performQuit({ forUpdate = false } = {}) {
     if (hostConnection.requestedAt !== null || (deployment?.state === 'active' && samePath(deployment.productRoot, productRoot))) {
       setQuitProgress(lastStatus.desktop?.mode === 'shared' ? '正在准备退出…' : '正在关闭后台服务…');
       try {
-          try { await control('shutdown', 90_000); }
-          catch (error) {
-            if (error.code !== 'SHARED_CODEX_RUNNING') throw error;
-            const answer = await dialog.showMessageBox(window, { type: 'question', title: '退出 Feishu Codex',
-              message: '同时退出 Codex？', detail: '将关闭本应用打开的 Codex，并停止飞书消息服务。若仍有任务正在运行，会保留服务并提示你。',
-              buttons: ['退出应用和 Codex', '取消'], defaultId: 1, cancelId: 1, noLink: true });
-            if (answer.response !== 0) {
-              setQuitProgress('');
-              return { ok: false, cancelled: true };
-            }
-            setQuitProgress('正在关闭后台服务…');
-            await control('shutdownAll', 120_000);
-          }
+        if (closeDesktop) {
+          const answer = await dialog.showMessageBox(window, { type: 'question', title: '退出全部服务',
+            message: '同时退出官方 Codex 和飞书服务？', detail: '如果仍有任务运行，将保留窗口并提示你。',
+            buttons: ['全部退出', '取消'], defaultId: 1, cancelId: 1, noLink: true });
+          if (answer.response !== 0) { setQuitProgress(''); return {ok:false,cancelled:true}; }
+        }
+        await control(closeDesktop ? 'shutdownAll' : 'shutdown', 120_000);
       }
       catch (error) {
         const presence = await ownedHostPresence();
@@ -390,7 +384,8 @@ async function start() {
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: '打开 Feishu Codex', click: showWindow },
       { label: '打开 Codex（连接飞书）', click: () => { if (startupPaused()) return showWindow(); void launch.openCodex().catch(error => { showWindow(); if (process.env.FEISHU_CODEX_TEST_HIDDEN !== '1') void dialog.showMessageBox(window, { type: 'info', title: '暂时无法打开 Codex', message: error.message, buttons: ['知道了'] }); }); } },
-      { type: 'separator' }, { label: '退出全部服务', click: () => { void quitAll().catch(() => {}); } },
+      { type: 'separator' }, { label: '退出 Feishu Codex', click: () => { void quitAll().catch(() => {}); } },
+      { label: '退出全部服务', click: () => { void quitAll(true).catch(() => {}); } },
     ]));
     tray.on('double-click', showWindow);
   }
@@ -419,7 +414,7 @@ async function start() {
       if (result.ok) { quitting = true; app.quit(); }
       return result;
     },
-    quit: quitAll,
+    quit: () => quitAll(),
     migrate,
     setupFresh,
     restoreExisting: async () => { const result = await restoreExisting(); await poll(); return result; },
@@ -438,8 +433,8 @@ async function start() {
   launch.start(preferences.get());
   setInterval(() => { void poll(); }, 2_000).unref();
   if (updates) {
-    setTimeout(() => { void updates.check(); }, 15_000).unref();
-    setInterval(() => { void updates.check(); }, 6 * 60 * 60 * 1000).unref();
+    if (!app.getVersion().includes('-develop')) setTimeout(() => { void updates.check(); }, 15_000).unref();
+    if (!app.getVersion().includes('-develop')) setInterval(() => { void updates.check(); }, 6 * 60 * 60 * 1000).unref();
   }
   await poll();
 }

@@ -176,7 +176,7 @@ function pollingFixture(hostConnection) {
     readJson: async () => ({ state: 'active', productRoot: 'fixture' }), samePath: () => true,
     launch: { update() {} }, publishStatus() {}, currentStatus: () => ctx.lastStatus,
   };
-  vm.runInNewContext(source.slice(source.indexOf('function startupPaused()'), source.indexOf('function quitAll()')), ctx);
+  vm.runInNewContext(source.slice(source.indexOf('function startupPaused()'), source.indexOf('function quitAll(')), ctx);
   return ctx;
 }
 
@@ -220,13 +220,13 @@ test('shared desktop quit shows progress through shutdown and restores the previ
       if (action === 'shutdown') throw Object.assign(Error('shared'), { code: 'SHARED_CODEX_RUNNING' });
     };
     context.dialog.showMessageBox = async () => ({ response: cancel ? 1 : 0 });
-    const result = await context.performQuit();
+    const result = await context.performQuit({closeDesktop:true});
     assert.equal(result.ok, !cancel);
-    assert.deepEqual(calls, cancel ? ['shutdown'] : ['shutdown', 'shutdownAll', 'quit']);
+    assert.deepEqual(calls, cancel ? [] : ['shutdownAll', 'quit']);
     assert.equal(statuses[0].state, 'stopping');
     assert.equal(statuses[0].canWrite, false);
     assert.equal(statuses[0].reason, '正在准备退出…');
-    if (!cancel) assert.equal(statuses.at(-1).reason, '正在关闭后台服务…');
+    if (!cancel) assert.equal(statuses.at(-1).reason, '正在准备退出…');
     assert.equal(statuses.at(-1).state, cancel ? 'ready' : 'stopping');
     assert.equal(statuses.at(-1).canWrite, cancel);
   }

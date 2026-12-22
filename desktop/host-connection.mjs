@@ -47,7 +47,7 @@ export class HostConnection {
     if (!this.retryPending) return connection.status;
     try {
       if (connection.status.state === 'ready'
-        && ['runtime', 'relay', 'bridge'].every(name => connection.status[name]?.state === 'ready')) return connection.status;
+        && ['runtime', 'bridge'].every(name => connection.status[name]?.state === 'ready')) return connection.status;
       return await this.retry(connection);
     } catch (error) {
       return { ...connection.status, actionError: error.message };

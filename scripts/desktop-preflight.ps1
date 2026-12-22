@@ -51,7 +51,7 @@
         (Join-Path $ProductRoot 'build\server\server.js'), (Join-Path $ProductRoot 'build\ui\index.html'), (Join-Path $ProductRoot 'desktop\host.mjs'),
         (Join-Path $ProductRoot 'scripts\desktop-idle.mjs'), (Join-Path $ProductRoot 'scripts\desktop-register.ps1'), (Join-Path $ProductRoot 'scripts\desktop-start.ps1'), (Join-Path $ProductRoot 'scripts\desktop-start.vbs'), (Join-Path $ProductRoot 'scripts\desktop-task-security.ps1'),
         (Join-Path $ProductRoot 'scripts\desktop-host.ps1'), (Join-Path $ProductRoot 'scripts\desktop-host.vbs'), (Join-Path $ProductRoot 'scripts\desktop-stop-owned.ps1'), (Join-Path $ProductRoot 'scripts\desktop-rollback.ps1'),
-        (Join-Path $ProductRoot 'scripts\launch-packaged-probe.ps1'), (Join-Path $ProductRoot 'scripts\launch-packaged-shared.ps1'), (Join-Path $ProductRoot 'scripts\launch-packaged-shared.vbs'), $NodePath,
+        (Join-Path $ProductRoot 'desktop\feishu-codex-link.exe'), (Join-Path $ProductRoot 'scripts\desktop-link.ps1'), (Join-Path $ProductRoot 'scripts\launch-native.ps1'), (Join-Path $ProductRoot 'scripts\launch-native.vbs'), $NodePath,
         (Join-Path $OldRoot 'dist\server.js'), (Join-Path $OldRoot 'scripts\stop.ps1'), (Join-Path $OldRoot 'scripts\shared-codex.ps1')
     )
     $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })

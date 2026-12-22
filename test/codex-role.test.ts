@@ -43,6 +43,7 @@ test('standalone channel context respects runtime support and stays out of nativ
     const directory = await mkdtemp(path.join(os.tmpdir(), 'feishu-codex-channel-'));
     const client = new CodexClient({
       command: { command: process.execPath, args: [fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url)), supported ? 'channel-context' : 'early', directory] },
+      channelSupport: async () => supported,
       codexHome: directory, requestTimeoutMs: 15_000, idleTimeoutMs: 30_000,
     });
     const prepared: unknown[] = [];

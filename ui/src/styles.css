@@ -515,3 +515,13 @@ div[role=alert],span[role=alert] { color: var(--red); background: #fff0ef }
   .permission-issue { margin-left: 0 }
   .permission-details a { margin-left: 0 }
 }
+.compatibility-details { border-top: 1px solid var(--line); padding: 8px 0 12px }
+.compatibility-details > div { display: grid; grid-template-columns: 16px 88px 1fr; column-gap: 9px; padding: 7px 0; font-size: 13px }
+.compatibility-details svg { margin-top: 3px; color: var(--green) }
+.compatibility-details span { color: var(--sub); overflow-wrap: anywhere }
+.compatibility-details .warning :is(svg,span) { color: #a9610a }
+.compatibility-details .error :is(svg,span) { color: var(--red) }
+@media (max-width: 570px) {
+  .compatibility-details > div { grid-template-columns: 16px 1fr; row-gap: 3px }
+  .compatibility-details span { grid-column: 2 }
+}

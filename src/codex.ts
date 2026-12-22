@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { CHANNEL_INSTRUCTIONS, channelContextParameters } from './channel-context.js';
+import { inspectProtocol } from './compatibility.js';
 import { readTurnTiming } from './turn-timing.js';
 import { isThreadInitializationRace, isThreadWriterConflict, THREAD_WRITER_MESSAGE } from './codex-errors.js';
 import { CodexTransportError, CodexRpcError, IGNORE_SERVER_REQUEST, WebsocketCodexConnection, validateCodexWebsocketUrl, type CodexConnection } from './codex-websocket.js';
@@ -18,6 +19,8 @@ export type CodexClientOptions = {
   bin?: string;
   codexHome?: string;
   websocketUrl?: string;
+  desktopLink?: string;
+  channelSupport?: (connection: CodexConnection) => Promise<boolean>;
   requestTimeoutMs?: number;
   /** Bounded transport recovery backoff; injectable for protocol tests. */
   reconnectDelaysMs?: readonly number[];
@@ -105,7 +108,18 @@ export class CodexClient implements CodexRuntime {
   /** Retain identities after cleanup so late broadcasts cannot become public notifications. */
   private ephemeralThreads = new Set<string>();
 
-  get supportsSteering(): boolean { return Boolean(this.options.websocketUrl); }
+  get supportsSteering(): boolean { return Boolean(this.options.desktopLink || this.options.websocketUrl); }
+  private async channelContext(connection: CodexConnection, input: CodexRunInput) {
+    if (!input.channel) return {};
+    let supported = false;
+    if (this.options.channelSupport) supported = await this.options.channelSupport(connection);
+    else if (!connection.shared) {
+      const { command, args } = this.options.command ?? resolveCodexCommand(this.options.bin);
+      supported = await inspectProtocol(command, args).then(protocol => protocol.context, () => false);
+    }
+    if (this.options.desktopLink && !supported) throw Error('无法验证隐藏指令，本条消息未提交，请重新检测 Codex 兼容性。');
+    return channelContextParameters(supported, input.channelInstructions);
+  }
   subscribe(listener: (event: RuntimeEvent) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -136,7 +150,7 @@ export class CodexClient implements CodexRuntime {
   }
 
   private async ensureWatch(threadId: string): Promise<void> {
-    if (!this.options.websocketUrl || this.closed || this.ephemeralThreads.has(threadId) || this.options.isExcludedThread?.(threadId)) return;
+    if (!this.supportsSteering || this.closed || this.ephemeralThreads.has(threadId) || this.options.isExcludedThread?.(threadId)) return;
     if (this.options.canWatch && !await this.options.canWatch()) { await this.releaseWatch(threadId); return; }
     let watcher = this.watchers.get(threadId);
     if (!watcher) { watcher = {}; this.watchers.set(threadId, watcher); }
@@ -233,7 +247,7 @@ export class CodexClient implements CodexRuntime {
   }
 
   async watchLoaded(): Promise<void> {
-    if (!this.options.websocketUrl || this.closed || this.loadedWatchTimer) return;
+    if (!this.supportsSteering || this.closed || this.loadedWatchTimer) return;
     const poll = async () => {
       if (this.loadedWatchBusy || this.closed) return;
       this.loadedWatchBusy = true;
@@ -282,7 +296,7 @@ export class CodexClient implements CodexRuntime {
 
   async run(input: CodexRunInput): Promise<{ threadId: string; text: string; turnId?: string; images?: string[] }> {
     if (this.closed) throw new Error('Codex 服务已关闭');
-    if (this.options.websocketUrl) return this.runShared(input);
+    if (this.supportsSteering) return this.runShared(input);
     if (input.threadId && this.active.has(input.threadId)) throw new Error('这个 Codex 会话正在处理另一条消息，请等待完成或先停止。');
     const connection = this.connect(input.cwd);
     const run: ActiveRun = {
@@ -297,7 +311,7 @@ export class CodexClient implements CodexRuntime {
     connection.onRequest = (method, params) => handleRuntimeRequest(input, method, params);
     try {
       await connection.initialize();
-      const channelContext = channelContextParameters(connection.initialized, input.channel !== undefined, input.channelInstructions);
+      const channelContext = await this.channelContext(connection, input);
       const compactChannelHeader = Boolean(channelContext.additionalContext);
       const response = record(await connection.request(input.threadId ? 'thread/resume' : 'thread/start', {
         ...(input.threadId ? { threadId: input.threadId, excludeTurns: true } : {}),
@@ -431,7 +445,7 @@ export class CodexClient implements CodexRuntime {
     };
     try {
       await connection.initialize();
-      const channelContext = channelContextParameters(connection.initialized, input.channel !== undefined, input.channelInstructions);
+      const channelContext = await this.channelContext(connection, input);
       const compactChannelHeader = Boolean(channelContext.additionalContext);
       recovery.creatingThread = !recovery.threadId;
       const response = recovery.threadId
@@ -585,7 +599,7 @@ export class CodexClient implements CodexRuntime {
   }
 
   async stop(threadId: string): Promise<void> {
-    if (this.options.websocketUrl) {
+    if (this.supportsSteering) {
       for (const recovery of this.sharedRecoveries) if (recovery.threadId === threadId) { recovery.stopped = true; recovery.cancel.abort(); }
       const matching = [...this.sharedRuns].filter(run => run.threadId === threadId);
       for (const run of matching) run.stopped = true;
@@ -733,7 +747,9 @@ export class CodexClient implements CodexRuntime {
 
   private connect(cwd = process.cwd()): CodexConnection {
     if (this.closed) throw new Error('Codex 服务已关闭');
-    const connection = this.options.websocketUrl !== undefined
+    const connection = this.options.desktopLink !== undefined
+      ? new WebsocketCodexConnection(undefined, this.options.requestTimeoutMs, this.options.desktopLink)
+      : this.options.websocketUrl !== undefined
       ? new WebsocketCodexConnection(this.options.websocketUrl, this.options.requestTimeoutMs)
       : new RpcConnection(this.options.command ?? resolveCodexCommand(this.options.bin), cwd, this.options);
     this.connections.add(connection);

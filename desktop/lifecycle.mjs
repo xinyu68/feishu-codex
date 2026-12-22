@@ -56,6 +56,13 @@ export function desktopMode(snapshot, sharedPort, launched) {
   const roots = snapshot.desktopRoots ?? [];
   if (snapshot.unknownDesktop) return { mode: 'unknown', pids: [], reason: '无法确认正在运行的 Codex 身份，已暂停发送。' };
   if (!roots.length) return { mode: 'closed', pids: [], reason: '' };
+  if (Object.hasOwn(snapshot,'nativeSession')) {
+    if (roots.length !== 1) return {mode:'unknown',pids:[],reason:'检测到多个 Codex 窗口进程，已暂停连接。'};
+    if (snapshot.nativeSession) return { mode:'shared',pids:[roots[0].pid],reason:'' };
+    const age = Date.now() - Date.parse(roots[0].startedAt);
+    if (age < 18000) return {mode:'unknown',pids:[roots[0].pid],reason:'正在等待官方 Codex 启动并连接…'};
+    return {mode:'independent',pids:[roots[0].pid],reason:'Codex 未加载连接组件。请保存工作并重新打开 Codex。'};
+  }
   let shared = 0;
   for (const root of roots) {
     const tree = new Set([root.pid]);

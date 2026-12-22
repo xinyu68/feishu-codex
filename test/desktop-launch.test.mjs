@@ -282,12 +282,13 @@ test('Windows login startup reflects the enabled state and verifies changes', ()
 });
 
 test('production packaged launcher uses a windowless script host and preserves the default Codex profile', async () => {
-  const powershell = await fs.readFile(path.join(root, 'scripts', 'launch-packaged-shared.ps1'), 'utf8');
-  const vbs = await fs.readFile(path.join(root, 'scripts', 'launch-packaged-shared.vbs'), 'utf8');
+  const powershell = await fs.readFile(path.join(root, 'scripts', 'launch-native.ps1'), 'utf8');
+  const vbs = await fs.readFile(path.join(root, 'scripts', 'launch-native.vbs'), 'utf8');
   assert.match(powershell, /System32\\wscript\.exe/);
   assert.match(powershell, /\/\/B \/\/NoLogo/);
   assert.doesNotMatch(powershell, /powershell\.exe/i);
-  assert.match(vbs, /CODEX_APP_SERVER_WS_URL/);
+  assert.match(vbs, /environment\("CODEX_CLI_PATH"\) = entryPath/);
+  assert.match(vbs, /environment.Remove "CODEX_APP_SERVER_WS_URL"/);
   assert.match(vbs, /shell\.Exec\(command\)/i);
   assert.doesNotMatch(vbs, /CODEX_HOME/);
   assert.doesNotMatch(vbs, /--user-data-dir/i);
@@ -331,8 +332,9 @@ function Get-CimInstance {}
 function Get-AppxPackage { @{ InstallLocation = $PSScriptRoot; Version = '1.0' } }
 function Invoke-CommandInDesktopPackage($AppId) { throw "selected $AppId" }
 $options = @{}
-if ($Launcher -like '*-probe.ps1') { $options.Mode = 'Shared' }
-& $Launcher -WsUrl 'ws://127.0.0.1:18791' -ResultPath $ResultPath @options
+if ($Launcher -like '*-probe.ps1') { $options.Mode = 'Shared'; $options.WsUrl='ws://127.0.0.1:18791' }
+else { $options.EntryPath = Join-Path $PSScriptRoot 'app/ChatGPT.exe' }
+& $Launcher -ResultPath $ResultPath @options
 exit $LASTEXITCODE
 `);
   const app = id => `<Application Id="${id}" Executable="app/ChatGPT.exe"/>`;
@@ -342,8 +344,8 @@ exit $LASTEXITCODE
     [skydive, '无法从安装包清单中唯一确定'], [app('App') + app('Other'), '无法从安装包清单中唯一确定'],
   ]) {
     await fs.writeFile(path.join(dir, 'AppxManifest.xml'), `<Package xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"><Applications>${entries}</Applications></Package>`);
-    for (const type of ['shared', 'probe']) {
-      await assert.rejects(runPowerShell(wrapper, [path.join(root, `scripts/launch-packaged-${type}.ps1`), report]));
+    for (const type of ['native', 'packaged-probe']) {
+      await assert.rejects(runPowerShell(wrapper, [path.join(root, `scripts/launch-${type}.ps1`), report]));
       const result = JSON.parse(await fs.readFile(report, 'utf8'));
       assert.ok(result.error.startsWith(expected), `${type}: ${result.error}`);
       await fs.unlink(report);

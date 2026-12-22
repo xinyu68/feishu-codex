@@ -1,11 +1,11 @@
 Option Explicit
 
-Dim arguments, executable, wsUrl, resultPath, shell, environment, fileSystem, process, command
+Dim arguments, executable, entryPath, resultPath, shell, environment, fileSystem, process, command
 Set arguments = WScript.Arguments
 If arguments.Count <> 3 Then WScript.Quit 2
 
 executable = arguments.Item(0)
-wsUrl = arguments.Item(1)
+entryPath = arguments.Item(1)
 resultPath = arguments.Item(2)
 
 On Error Resume Next
@@ -15,7 +15,7 @@ environment.Remove "CODEX_APP_SERVER_WS_URL"
 environment.Remove "CODEX_APP_SERVER_FORCE_CLI"
 environment.Remove "CODEX_ELECTRON_USER_DATA_PATH"
 environment.Remove "ELECTRON_RUN_AS_NODE"
-environment("CODEX_APP_SERVER_WS_URL") = wsUrl
+environment("CODEX_CLI_PATH") = entryPath
 
 Set fileSystem = CreateObject("Scripting.FileSystemObject")
 shell.CurrentDirectory = fileSystem.GetParentFolderName(executable)

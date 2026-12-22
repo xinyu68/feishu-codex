@@ -1,4 +1,5 @@
 import type { PermissionCheck } from '../../src/feishu-permissions';
+import type { CompatibilityReport } from '../../src/compatibility';
 
 export type Config = {
   appId: string; hasSecret: boolean; enabled: boolean; allowedActors: string[];
@@ -24,6 +25,7 @@ export type AppState = {
   config: Config;
   connection: { status: 'stopped' | 'connecting' | 'connected' | 'error'; detail?: string;  };
   permissionCheck?: PermissionCheck;
+  compatibility?: CompatibilityReport | null;
   codex: { available: boolean; authenticated?: boolean; version?: string; mode?: string; error?: string };
   runtime?: DesktopStatus;
   notificationTargets?: DesktopNotificationTarget[];

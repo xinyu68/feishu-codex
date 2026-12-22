@@ -32,11 +32,11 @@ export async function verifyDesktopPackage(resources) {
   const product = path.join(resources, 'product');
   const skill = 'skills/feishu-codex/SKILL.md';
   if (digest(await fs.readFile(path.join(sourceRoot, skill))) !== digest(await fs.readFile(path.join(product, skill)))) throw new Error('安装包内置 Skill 缺失或不完整。');
-  for (const file of ['scripts/hermes-runtime.py','skills/feishu-codex-hermes','build/server/hermes.js','build/server/group-consult.js','build/server/local-rooms.js']) {
+  for (const file of ['scripts/hermes-runtime.py','skills/feishu-codex-hermes','build/server/hermes.js','build/server/group-consult.js','build/server/local-rooms.js','build/server/desktop-tools-relay.js','scripts/launch-packaged-shared.ps1','desktop/runtime-bundle.mjs']) {
     if (await fs.stat(path.join(product, file)).then(() => true, () => false)) throw new Error('安装包仍包含旧模块 ' + file);
   }
-  for (const entry of ['desktop/playwright-mcp.mjs', 'scripts/playwright-mcp.mjs']) {
-    if (digest(await fs.readFile(path.join(sourceRoot, entry))) !== digest(await fs.readFile(path.join(product, entry)))) throw new Error(`安装包浏览器组件缺失或不完整：${entry}`);
+  for (const entry of ['desktop/feishu-codex-link.exe', 'desktop/desktop-link.cjs', 'desktop/native-link.mjs', 'scripts/desktop-link.ps1', 'scripts/launch-native.ps1', 'scripts/launch-native.vbs']) {
+    if (digest(await fs.readFile(path.join(sourceRoot, entry))) !== digest(await fs.readFile(path.join(product, entry)))) throw new Error(`安装包桌面连接组件缺失或不完整：${entry}`);
   }
   const expected = path.join(sourceRoot, '.desktop-package', 'product', 'node_modules');
   const dependencyFiles = await verifyDependencyTree(expected, path.join(product, 'node_modules'));
@@ -47,9 +47,6 @@ export async function verifyDesktopPackage(resources) {
   const code = `import path from 'node:path'; import { pathToFileURL } from 'node:url';
     for (const entry of ['desktop/host.mjs', 'build/server/server.js'])
       await import(pathToFileURL(path.join(process.argv[1], entry)).href);
-    const { installedMcpCli, browserConnectionFlag } = await import(pathToFileURL(path.join(process.argv[1], 'scripts/playwright-mcp.mjs')).href);
-    await import('node:fs/promises').then(fs => fs.access(installedMcpCli()));
-    await browserConnectionFlag('chrome');
     console.log('packaged runtime imports passed');`;
   const output = await new Promise((resolve, reject) => {
     const child = spawn(node, ['--input-type=module', '--eval', code, product], {

@@ -1,6 +1,6 @@
 {
   "name": "feishu-codex",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "private": true,
   "type": "module",
   "description": "Continue the same Codex conversation between your Windows desktop and Feishu",
@@ -37,7 +37,6 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "test": "node --test --test-concurrency=4 --import tsx test/*.test.ts test/*.test.mjs",
     "test:ui": "playwright test",
-    "verify:browser": "node scripts/verify-playwright-mcp.mjs",
     "package:prepare": "node scripts/prepare-desktop-package.mjs",
     "package:dir": "npm run build && npm run package:prepare && electron-builder --dir --win --x64 --publish never",
     "package:win": "npm run build && npm run package:prepare && electron-builder --win nsis --x64 --publish never"
@@ -47,13 +46,11 @@
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.72.0",
-    "@playwright/mcp": "0.0.85",
     "electron-updater": "6.8.9",
     "ws": "8.21.3",
     "yaml": "2.8.2"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "1.32.2",
     "@playwright/test": "1.63.0",
     "@types/node": "22.19.15",
     "@types/react": "19.3.0",

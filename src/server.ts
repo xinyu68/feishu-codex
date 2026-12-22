@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Store, localDay, defaultDataDir } from './store.js';
 import { Bridge, UserError, errorText } from './bridge.js';
 import { CodexClient } from './codex.js';
+import { CompatibilityMonitor } from './compatibility.js';
 import { GROUP_CONTEXT_PATH, groupContextScope, MESSAGE_CONNECTION_PATH, MESSAGE_SEND_PATH, MessageSendError } from './message-request.js';
 import { DefaultMessageSender } from './message-sender.js';
 import { readRuntimeConfig } from './runtime-config.js';
@@ -33,10 +34,13 @@ export async function startServer(options: { port?: number; dataDir?: string; co
   };
   const port = options.port ?? Number(process.env.FEISHU_CODEX_PORT || 8790);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('无效的服务端口');
-  const runtime = readRuntimeConfig(store.dir);
+  const desktopLink = process.env.FEISHU_CODEX_DESKTOP_HOST === '1' ? process.env.FEISHU_CODEX_LINK_DIR : undefined;
+  const runtime = desktopLink ? { mode: 'shared' as const, websocketUrl: undefined } : readRuntimeConfig(store.dir);
   const gateFile = options.writeGateFile ?? process.env.FEISHU_CODEX_WRITE_GATE_FILE;
   const checkWrite = async () => { try { await assertWriteAllowed(gateFile); } catch (error) { throw new UserError(errorText(error), 503); } };
-  const codex = options.codex ?? new CodexClient({ websocketUrl: runtime.websocketUrl,
+  const compatibility = desktopLink ? new CompatibilityMonitor(desktopLink, () => publish({ type: 'state' })) : undefined;
+  const codex = options.codex ?? new CodexClient({ desktopLink, websocketUrl: runtime.websocketUrl,
+    channelSupport: compatibility ? connection => compatibility.requireContext(connection.desktopRevision) : undefined,
     canWatch: async () => { try { await checkWrite(); return true; } catch { return false; } },
     isExcludedThread: threadId => store.isExcludedThread(threadId),
   });
@@ -72,6 +76,7 @@ export async function startServer(options: { port?: number; dataDir?: string; co
   heartbeat.unref();
   let previousHostStatus = '';
   const hostHeartbeat = gateFile ? setInterval(() => {
+    compatibility?.refresh();
     const { updatedAt: _updated, ...status } = readDesktopRuntimeStatus(gateFile);
     const current = JSON.stringify(status);
     if (status.state === 'ready') bridge.reportConnectionState(false);
@@ -80,6 +85,7 @@ export async function startServer(options: { port?: number; dataDir?: string; co
     if (current !== previousHostStatus) { previousHostStatus = current; publish({ type: 'runtime' }); }
   }, 3000) : undefined;
   hostHeartbeat?.unref();
+  compatibility?.refresh();
   const startedAt = new Date().toISOString();
   const csrfToken = crypto.randomBytes(32).toString('hex');
   type BotConnection = { status: ConnectionStatus; detail?: string };
@@ -308,7 +314,8 @@ export async function startServer(options: { port?: number; dataDir?: string; co
           void checkCodex();
           return json(response, {
             csrfToken, service: { name: 'Feishu Codex', version: PRODUCT_VERSION, startedAt, uptimeSeconds: Math.floor((Date.now() - Date.parse(startedAt)) / 1000) },
-            config: store.publicConfig(), connection: connectionFor(), permissionCheck, codex: { ...codexStatus, mode: runtime.mode },
+            config: store.publicConfig(), connection: connectionFor(), permissionCheck, compatibility: compatibility ? compatibility.report ?? null : undefined,
+            codex: { ...codexStatus, mode: runtime.mode },
             runtime: readDesktopRuntimeStatus(gateFile),
             stats: { messagesToday: store.state.dailyMessages[localDay()] ?? 0, totalTurns: store.state.totalTurns },
             pendingActors: store.state.pendingActors, pendingGroups: store.state.pendingGroups, groupsSyncedAt: store.state.groupsSyncedAt,
@@ -363,6 +370,12 @@ export async function startServer(options: { port?: number; dataDir?: string; co
             child.once('error', reject);
             child.once('spawn', () => { child.unref(); resolve(); });
           });
+          return json(response, { ok: true });
+        }
+        if (request.method === 'POST' && url.pathname === '/api/compatibility/check') {
+          if (!compatibility) throw new UserError('仅桌面接入支持兼容性自检。', 409);
+          compatibility.refresh(true);
+          if (!compatibility.report) throw new UserError('请先打开 Codex 并连接飞书。', 409);
           return json(response, { ok: true });
         }
         if (request.method === 'POST' && url.pathname === '/api/permissions/check') {

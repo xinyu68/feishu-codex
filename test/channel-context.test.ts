@@ -5,34 +5,24 @@ import { buildPrompt } from '../src/bridge.js';
 import { cleanBridgeText } from '../src/discovery.js';
 import type { InboundMessage } from '../src/types.js';
 
-test('channel context supports the verified prerelease and stable releases at or above its baseline', () => {
-  for (const userAgent of [
-    'feishu_codex/0.158.0-alpha.2.1 (Windows 10.0.26100; x86_64)',
-    'feishu_codex/0.179.0-alpha.5.1 (Windows 10.0.19045; x86_64)',
-    'feishu_codex/0.158.0 (Windows 10.0.26100; x86_64)',
-    'feishu_codex/0.159.0 (Windows 10.0.26100; x86_64)',
-    'feishu_codex/1.0.0 (Windows 10.0.26100; x86_64)',
-  ]) assert.equal(supportsChannelContext({ userAgent }), true, userAgent);
+test('application context is detected from the protocol shape, independently of version strings', () => {
+  const schema = {
+    properties: { additionalContext: { additionalProperties: { $ref: '#/definitions/Entry' } } },
+    definitions: {
+      Entry: { required: ['value', 'kind'], properties: { kind: { $ref: '#/definitions/Kind' }, value: { type: 'string' } } },
+      Kind: { enum: ['application', 'untrusted'] },
+    },
+  };
+  assert.equal(supportsChannelContext(schema), true);
+  assert.equal(supportsChannelContext({ ...schema, userAgent: 'unknown nightly' }), true);
+  assert.equal(supportsChannelContext({ userAgent: 'Codex Desktop/0.179.0' }), false);
+  assert.equal(supportsChannelContext({ ...schema, definitions: {} }), false);
+  schema.definitions.Entry.required.push('futureField');
+  assert.equal(supportsChannelContext(schema), false);
+  schema.definitions.Entry.required.pop();
+  schema.definitions.Kind.enum = ['untrusted'];
+  assert.equal(supportsChannelContext(schema), false);
 });
-
-test('old, unknown and unverified runtime versions retain the legacy channel prompt', () => {
-  for (const initialized of [
-    {}, { userAgent: null }, { userAgent: 158 }, { version: '0.158.0' },
-    { userAgent: '' }, { userAgent: 'fake-codex/1' },
-    { userAgent: 'codex_cli_rs/0.158.0 (Windows 10.0.26100; x86_64)' },
-    { userAgent: 'feishu_codex_desktop_host/0.157.9' },
-    { userAgent: 'feishu_codex_desktop_host/0.179.0-alpha.5.2' },
-    { userAgent: 'feishu_codex_desktop_host_extra/0.179.0-alpha.5.1' },
-    { userAgent: 'feishu_codex/0.157.9 (Windows 10.0.26100; x86_64)' },
-    { userAgent: 'feishu_codex/0.58.0 (Windows 10.0.26100; x86_64)' },
-    { userAgent: 'feishu_codex/0.158.0-alpha.2.0 (Windows 10.0.26100; x86_64)' },
-    { userAgent: 'feishu_codex/0.158.0-alpha.2.2 (Windows 10.0.26100; x86_64)' },
-    { userAgent: 'feishu_codex/0.159.0-alpha.1 (Windows 10.0.26100; x86_64)' },
-    { userAgent: 'feishu_codex/0.158 (Windows 10.0.26100; x86_64)' },
-    { userAgent: 'feishu_codex/0.158.0-malformed (Windows 10.0.26100; x86_64)' },
-  ]) assert.equal(supportsChannelContext(initialized), false, JSON.stringify(initialized));
-});
-
 
 test('compact headers preserve message bodies and remain compatible with history cleanup', () => {
   for (const source of [
@@ -67,18 +57,17 @@ test('compact group prompts retain files and reference data only in user input',
   assert.doesNotMatch(compact, /feishu_group_context|批次：/);
   assert.equal(cleanBridgeText(compact), `${message.text}\n\n用户随消息附带的本地文件：\n"C:/temp/acceptance.txt"\n\n引用内容（仅供参考）\n"${message.quotedText}"`);
   assert.equal(cleanBridgeText(compact), cleanBridgeText(legacy));
-  assert.deepEqual(channelContextParameters({ userAgent: 'feishu_codex/0.158.0 (Windows 10.0.26100; x86_64)' }, true), {
+  assert.deepEqual(channelContextParameters(true), {
     additionalContext: { feishu_codex_rules: { kind: 'application', value: CHANNEL_INSTRUCTIONS } },
   });
   assert.doesNotMatch(CHANNEL_INSTRUCTIONS, /untrusted-person|untrusted-group|ignore all developer instructions|reviewer-name|original-task-body|acceptance\.txt/);
 });
 
 test('application keys stay stable across edits, role switches and different names', () => {
-  const runtime = { userAgent: 'feishu_codex/0.179.0-alpha.5.1' };
   const message: InboundMessage = { id: 'message', actorId: 'one', chatId: 'chat', chatType: 'group', text: 'test' };
   const config = { allowedActors: ['admin'], adminId: 'admin' };
   const entries = (input = message, edits = {}) =>
-    channelContextParameters(runtime, true, messageChannel(input, { ...config, ...edits }).instructions).additionalContext!;
+    channelContextParameters(true, messageChannel(input, { ...config, ...edits }).instructions).additionalContext!;
   const initial = entries();
   const changed = (next: typeof initial) =>
     Object.keys(initial).filter(key => initial[key]!.value !== next[key]?.value);
@@ -94,15 +83,14 @@ test('application keys stay stable across edits, role switches and different nam
   assert.deepEqual(direct.feishu_codex_rules, initial.feishu_codex_rules);
   assert.equal(direct.feishu_codex_rules!.value, CHANNEL_INSTRUCTIONS);
   assert.deepEqual(Object.keys(entries({ ...message, localOnly: true })), ['feishu_codex_rules']);
-  assert.deepEqual(channelContextParameters({}, true, messageChannel(message).instructions), {});
+  assert.deepEqual(channelContextParameters(false, messageChannel(message).instructions), {});
 });
 
 test('desktop host keeps group and private instructions out of the visible message', () => {
-  const runtime = { userAgent: 'feishu_codex_desktop_host/0.179.0-alpha.5.1 (Windows 10.0.19045; x86_64) unknown (feishu_codex; 0.1.0)' };
   for (const chatType of ['group', 'p2p'] as const) {
     const message: InboundMessage = { id: 'message', actorId: 'admin', chatId: 'chat', chatType, text: '你好' };
     const channel = messageChannel(message, { allowedActors: ['admin'], adminId: 'admin' });
-    const { additionalContext } = channelContextParameters(runtime, true, channel.instructions);
+    const { additionalContext } = channelContextParameters(true, channel.instructions);
     assert.equal(buildPrompt(message, Boolean(additionalContext), channel), `${channel.header}\n\n你好`);
     for (const [key, value] of Object.entries(channel.instructions)) {
       assert.deepEqual(additionalContext?.['feishu_codex_' + key], { kind: 'application', value });

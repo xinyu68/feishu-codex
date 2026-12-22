@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import WebSocket from 'ws';
 import type { RuntimeRequestContext } from './types.js';
 
@@ -13,6 +15,7 @@ export class CodexTransportError extends Error {
 }
 export interface CodexConnection {
   readonly shared: boolean;
+  readonly desktopRevision?: string;
   readonly exited: Promise<void>;
   readonly isClosed: boolean;
   initialized: RpcParams;
@@ -34,9 +37,23 @@ export function validateCodexWebsocketUrl(value: string): string {
   return url.toString();
 }
 
+// Resolve again for every connection. Desktop upgrades and restarts rotate
+// both the port and the credential without restarting the Feishu listener.
+export function desktopEndpoint(directory: string): { url: string; token: string; revision?: string } {
+  try {
+    const { url, proxy, revision } = JSON.parse(fs.readFileSync(path.join(directory, 'active.json'), 'utf8'));
+    if (!Number.isSafeInteger(proxy) || proxy <= 0) throw new Error();
+    const validated = validateCodexWebsocketUrl(url);
+    const token = fs.readFileSync(path.join(directory, 'session-' + proxy + '.key'), 'utf8');
+    if (!/^[\w-]{43}$/.test(token)) throw new Error();
+    return { url: validated, token, ...(typeof revision === 'string' && {revision}) };
+  } catch { throw new CodexTransportError('官方 Codex 尚未连接，请打开 Codex 后重试。'); }
+}
+
 /** This transport owns only its socket. It never starts, stops or replaces the shared server. */
 export class WebsocketCodexConnection implements CodexConnection {
   readonly shared = true;
+  readonly desktopRevision?: string;
   readonly exited: Promise<void>;
   initialized: RpcParams = {};
   onNotification?: (method: string, params: RpcParams) => void;
@@ -50,8 +67,12 @@ export class WebsocketCodexConnection implements CodexConnection {
   private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   private readonly serverRequests = new Map<string, { controller: AbortController; params: RpcParams }>();
 
-  constructor(url: string, private readonly requestTimeoutMs = 45_000) {
-    this.socket = new WebSocket(validateCodexWebsocketUrl(url), { handshakeTimeout: requestTimeoutMs, perMessageDeflate: false, maxPayload: 32 * 1024 * 1024 });
+  constructor(url: string | undefined, private readonly requestTimeoutMs = 45_000, directory?: string) {
+    const endpoint = directory ? desktopEndpoint(directory) : null;
+    this.desktopRevision = endpoint?.revision;
+    this.socket = new WebSocket(endpoint?.url ?? validateCodexWebsocketUrl(url ?? ''), {
+      ...(endpoint && { headers: { Authorization: 'Bearer ' + endpoint.token } }),
+      handshakeTimeout: requestTimeoutMs, perMessageDeflate: false, maxPayload: 32 * 1024 * 1024 });
     this.opened = new Promise((resolve, reject) => {
       this.socket.once('open', resolve);
       this.socket.once('error', error => reject(new CodexTransportError('无法连接 Codex 服务，请在 Feishu Codex 中重试连接。', error)));

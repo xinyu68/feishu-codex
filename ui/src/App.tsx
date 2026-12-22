@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  ArrowUpRight, BookOpen, CheckCircle2, ChevronRight, CircleAlert, CircleHelp, CirclePower, History,
+  ArrowUpRight, BookOpen, CheckCircle2, ChevronDown, ChevronRight, CircleAlert, CircleHelp, CirclePower, History,
   LoaderCircle, LogOut, MessagesSquare, Monitor, MonitorCog, PanelBottomClose, RefreshCw, Settings, SquareTerminal, UsersRound, X
 } from 'lucide-react';
 import { ConfirmProvider, CopyButton, Feedback, Panel, Row, Select, Switch, useConfirm, type Save } from './Controls';
@@ -18,6 +18,38 @@ const time = (s: string) => new Date(s).toLocaleString('zh-CN', { month:'2-digit
 const connectionLabel = { connected: '飞书已连接', connecting: '飞书连接中', stopped: '飞书未连接', error: '飞书连接异常' };
 function Brand() {
   return <img className="brand-mark" src="/feishu-codex-icon.png" alt="" draggable={false}/>;
+}
+
+function CodexCompatibility({ check, pending, recheck }: {
+  check: AppState['compatibility']; pending: boolean; recheck: () => void;
+}) {
+  const issues = check?.items.filter(item => item.status !== 'ok').length ?? 0;
+  const [expanded, setExpanded] = useState(issues > 0);
+  useEffect(() => { if (issues) setExpanded(true); }, [issues]);
+  const checking = pending || check?.checking;
+  const summary = !check ? '等待桌面连接' : checking ? '正在检测…'
+    : issues ? issues + ' 项需关注' : check.items.length + ' 项通过';
+  const detail = [check?.version && 'Codex ' + check.version, check?.checkedAt && '上次检测 ' + time(check.checkedAt)]
+    .filter(Boolean).join(' · ') || '连接桌面或更新 Codex 后自动检测';
+  return <>
+    <Row icon={MonitorCog} title={<div className="permission-heading">Codex 兼容性自检
+      <span role="status" className={!check || checking ? '' : issues ? 'warning-text' : 'complete'}>{summary}</span>
+    </div>} detail={detail}>
+      <div className="actions">
+        {!!check?.items.length && <button type="button" className="ghost" aria-expanded={expanded} aria-controls="compatibility-details"
+          onClick={() => setExpanded(!expanded)}>{expanded ? '收起详情' : '查看详情'}<ChevronDown size={14}/></button>}
+        <button type="button" disabled={!check || checking} onClick={recheck} aria-label="重新检测 Codex 兼容性">
+          <RefreshCw size={14} className={checking ? 'spin' : ''}/>重新检测
+        </button>
+      </div>
+    </Row>
+    <div className="compatibility-details" id="compatibility-details" hidden={!expanded || !check?.items.length}>
+      {check?.items.map(item => <div key={item.title} className={item.status}>
+        {item.status === 'ok' ? <CheckCircle2 size={15} aria-label="通过"/> : <CircleAlert size={15} aria-label="需关注"/>}
+        <strong>{item.title}</strong><span>{item.detail}</span>
+      </div>)}
+    </div>
+  </>;
 }
 
 function Credentials({config, connect, pending}: {
@@ -197,7 +229,7 @@ function Desktop() {
   const independentDesktop = desktop?.desktop?.mode === 'independent';
   const openingDesktop = desktop?.launch?.state === 'opening';
   const switchingDesktop = ['confirming','switching'].includes(desktop?.launch?.state || '');
-  const canOpenDesktop = desktop?.runtime?.state === 'ready' && desktop?.canWrite !== false;
+  const canOpenDesktop = desktop?.desktop?.mode === 'closed' || desktop?.desktop?.mode === 'shared';
   const codexReady = !offline && state?.codex.available && state.codex.authenticated !== false &&
     !independentDesktop && desktop?.canWrite !== false &&
     ![desktop?.runtime?.state, desktop?.bridge?.state].some(s => s && s !== 'ready');
@@ -265,6 +297,7 @@ function Desktop() {
   </div>;
   const props = {state, post, save};
   const missing = state.permissionCheck?.items.filter(item => item.required && item.status === 'missing') ?? [];
+  const incompatibilities = state.compatibility?.items.filter(item => item.status !== 'ok') ?? [];
   const feishuId = config.appId.length > 12 ? config.appId.slice(0, 8) + '••••' + config.appId.slice(-4) : 'cli_••••';
   return <Feedback.Provider value={feedback}>
     <div className="shell">
@@ -315,6 +348,11 @@ function Desktop() {
               <span>飞书配置不完整，{missing.map(item => item.title).join('、')}可能无法使用。</span>
               <button onClick={() => navigate('应用设置')}>查看详情<ChevronRight size={14}/></button>
             </div>}
+          {!offline && !showGuidance && tab !== '应用设置' && incompatibilities.length > 0 &&
+            <div className="notice-bar warning" role="status">
+              <span>Codex 兼容性自检发现异常，{incompatibilities.map(item => item.title).join('、')}需关注。</span>
+              <button onClick={() => navigate('应用设置')}>查看详情<ChevronRight size={14}/></button>
+            </div>}
           <div className="content" ref={content}>
             <fieldset disabled={busy || offline} key={config.appId}>
               {tab === '运行记录' && <Records {...props} manage={() => navigate('访问管理')}/>}
@@ -345,12 +383,14 @@ function Desktop() {
                   <RobotPermissions appId={config.appId} check={state.permissionCheck} connected={connected}
                     initiallyOpen={missing.length > 0} pending={action === 'permissions/check'}
                     recheck={() => perform('permissions/check', () => request('/api/permissions/check', {}))}/>
+                  {state.compatibility !== undefined && <CodexCompatibility check={state.compatibility}
+                    pending={action === 'compatibility/check'} recheck={() => post('compatibility/check', {})}/>}
                   {editing && <Panel title="修改飞书凭证" kind="modal" close={() => setEditing(false)}>{form}</Panel>}
                 </section>
                 <h2>启动与关闭</h2>
                 <section className="settings-group">
                   {native?.getPreferences ? <>
-                    <Row icon={MonitorCog} title="启动应用时同时打开 Codex" detail="关闭后仍可在飞书使用 Codex，下次启动生效。">
+                    <Row icon={MonitorCog} title="启动应用时同时打开 Codex" detail="关闭此选项后，请自行打开 Codex，飞书会自动连接。">
                       <Switch label="启动应用时同时打开 Codex" value={preferences?.openCodexOnLaunch ?? true} disabled={!preferences}
                         change={openCodexOnLaunch => saveDesktopPreferences({openCodexOnLaunch}, '启动偏好已保存，下次启动或重新双击应用图标时生效')}/>
                     </Row>
@@ -362,7 +402,7 @@ function Desktop() {
                       detail={preferences?.closeWindowAction === 'quit' ? '退出前会检查运行中的任务。' : '收起到托盘，任务和飞书连接继续运行。'}>
                       <Select label="点击窗口关闭按钮" value={preferences?.closeWindowAction || 'tray'} disabled={!preferences}
                         change={v => saveDesktopPreferences({closeWindowAction: v as 'tray' | 'quit'}, '关闭窗口方式已保存')}>
-                        <option value="tray">收起到托盘</option><option value="quit">退出全部服务</option>
+                        <option value="tray">收起到托盘</option><option value="quit">退出 Feishu Codex</option>
                       </Select>
                     </Row>
                     {preferencesError && <p role="alert">无法读取桌面设置，{preferencesError}</p>}
