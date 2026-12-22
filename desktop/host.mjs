@@ -3,6 +3,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
 import { atomicJson, closeWindowVerified, inspectWindows, readJson, runPowerShell, stopVerified } from './windows.mjs';
@@ -327,6 +328,19 @@ async function runHost(options, dataDir, directory, log, startup) {
     return desktopMode(current, current.nativeSession?.port, null);
   }
 
+  // Windows can lose the path of a short-lived ChatGPT.exe during enumeration.
+  // Reinspect the whole process tree and socket before dropping a working link.
+  async function inspectForConnection(maxAge = 0) {
+    let current = await inspectFresh(maxAge);
+    for (const wait of [200, 500, 1000]) {
+      if (stopping || !classify(current).identityPending) break;
+      await delay(wait);
+      if (stopping) break;
+      current = await inspectFresh();
+    }
+    return current;
+  }
+
   async function connectDesktop(current) {
     desktop = classify(current);
     const next = current.nativeSession;
@@ -376,7 +390,7 @@ async function runHost(options, dataDir, directory, log, startup) {
 
   async function tick({startupTrace} = {}) {
     startupTrace?.phase('connectDesktop');
-    const current = await inspectFresh();
+    const current = await inspectForConnection();
     await connectDesktop(current);
     await publish();
     if (retryLaunchAt && Date.now() >= retryLaunchAt && !stopping) {
@@ -398,10 +412,11 @@ async function runHost(options, dataDir, directory, log, startup) {
   }
 
   async function checkWrite() {
-    const current = await inspectFresh(500);
+    const current = await inspectForConnection(500);
     const candidate = current.nativeSession;
-    if (!candidate || !endpoint || endpoint.proxy !== candidate.proxy || endpoint.server !== candidate.server || endpoint.url !== candidate.url || classify(current).mode !== 'shared')
-      return {canWrite:false,reason:'Codex 正在等待连接，请打开官方桌面后重试。'};
+    const mode = classify(current);
+    if (!candidate || !endpoint || endpoint.proxy !== candidate.proxy || endpoint.server !== candidate.server || endpoint.url !== candidate.url || mode.mode !== 'shared')
+      return {canWrite:false,reason:mode.reason || 'Codex 正在等待连接，请打开官方桌面后重试。'};
     const state = await publish({persist:false});
     return {canWrite:state.canWrite,reason:state.reason};
   }

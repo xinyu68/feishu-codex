@@ -83,3 +83,25 @@ test('host redirects and malformed responses never authorize writes or forward t
   fs.writeFileSync(controlFile, 'null');
   await assert.rejects(assertWriteAllowed(file), /身份已变化/);
 });
+
+test('identity wait stops on a changed host or shutdown and never grants writes on timeout', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-codex-gate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'host-state.json');
+  const pending = {
+    pid: process.pid, state: 'paused', canWrite: false, updatedAt: new Date().toISOString(),
+    desktop: { mode: 'unknown', identityPending: true }, reason: '无法确认正在运行的 Codex 身份',
+  };
+  fs.writeFileSync(file, JSON.stringify(pending));
+  const changed = assertWriteAllowed(file);
+  fs.writeFileSync(file, JSON.stringify({ ...pending, pid: process.pid + 1, state: 'ready', canWrite: true }));
+  await assert.rejects(changed, /后台身份已变化/);
+
+  fs.writeFileSync(file, JSON.stringify(pending));
+  const stopping = assertWriteAllowed(file);
+  fs.writeFileSync(file, JSON.stringify({ ...pending, state: 'stopping', reason: '后台正在退出' }));
+  await assert.rejects(stopping, /正在退出/);
+
+  fs.writeFileSync(file, JSON.stringify(pending));
+  await assert.rejects(assertWriteAllowed(file), /无法确认正在运行的 Codex 身份/);
+});

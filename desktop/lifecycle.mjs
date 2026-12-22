@@ -54,7 +54,7 @@ export function matchesEntry(process, entry) {
 
 export function desktopMode(snapshot, sharedPort, launched) {
   const roots = snapshot.desktopRoots ?? [];
-  if (snapshot.unknownDesktop) return { mode: 'unknown', pids: [], reason: '无法确认正在运行的 Codex 身份，已暂停发送。' };
+  if (snapshot.unknownDesktop) return { mode: 'unknown', pids: [], identityPending: roots.length <= 1, reason: '无法确认正在运行的 Codex 身份，已暂停发送。' };
   if (!roots.length) return { mode: 'closed', pids: [], reason: '' };
   if (Object.hasOwn(snapshot,'nativeSession')) {
     if (roots.length !== 1) return {mode:'unknown',pids:[],reason:'检测到多个 Codex 窗口进程，已暂停连接。'};

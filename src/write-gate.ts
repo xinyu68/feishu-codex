@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export type DesktopRuntimeStatus = {
   version?: number;
@@ -9,7 +10,7 @@ export type DesktopRuntimeStatus = {
   reason?: string;
   runtime?: { state: string; pid?: number };
   bridge?: { state: string; pid?: number };
-  desktop?: { mode: string; pids: number[] };
+  desktop?: { mode: string; pids: number[]; identityPending?: boolean };
   updatedAt?: string;
 };
 
@@ -36,14 +37,27 @@ export function readDesktopRuntimeStatus(file = process.env.FEISHU_CODEX_WRITE_G
       canWrite: saved.canWrite === true,
       ...(typeof saved.reason === 'string' ? { reason: saved.reason.slice(0, 1000) } : {}),
       runtime: component(saved.runtime), bridge: component(saved.bridge),
-      desktop: { mode: typeof saved.desktop?.mode === 'string' ? saved.desktop.mode : 'unknown', pids: Array.isArray(saved.desktop?.pids) ? saved.desktop.pids.filter((id: unknown) => Number.isSafeInteger(id) && Number(id) > 0) : [] },
+      desktop: {
+        mode: typeof saved.desktop?.mode === 'string' ? saved.desktop.mode : 'unknown',
+        pids: Array.isArray(saved.desktop?.pids) ? saved.desktop.pids.filter((id: unknown) => Number.isSafeInteger(id) && Number(id) > 0) : [],
+        ...(saved.desktop?.identityPending === true && { identityPending: true }),
+      },
       updatedAt: new Date(at).toISOString(),
     };
   } catch { return unavailable('Codex 服务尚未就绪，请在应用中查看连接状态。'); }
 }
 
 export async function assertWriteAllowed(file = process.env.FEISHU_CODEX_WRITE_GATE_FILE): Promise<void> {
-  const status = readDesktopRuntimeStatus(file);
+  let status = readDesktopRuntimeStatus(file);
+  // A paused heartbeat can outlive the transient inspection failure. Allow one
+  // five-second host poll to recover, then require the usual live write check.
+  const hostPid = status.pid;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (!hostPid || status.state !== 'paused' || status.desktop?.mode !== 'unknown' || !status.desktop.identityPending) break;
+    await delay(500);
+    status = readDesktopRuntimeStatus(file);
+    if (status.pid !== hostPid) throw new Error('后台身份已变化，请恢复连接后重试。');
+  }
   if (!status.canWrite) throw new Error(status.reason || '当前暂时不能发送消息，请先恢复连接。');
   if (!file) return;
   let control: { port: number; token: string; pid: number };

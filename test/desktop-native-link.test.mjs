@@ -11,6 +11,7 @@ import { startHost, runtimeProbe } from '../desktop/host.mjs';
 import { availableSessions, matchSession, sessionSecret } from '../desktop/native-link.mjs';
 import { desktopMode } from '../desktop/lifecycle.mjs';
 import { WebsocketCodexConnection, desktopEndpoint } from '../src/codex-websocket.ts';
+import { assertWriteAllowed } from '../src/write-gate.ts';
 
 const url = 'ws://127.0.0.1:30218';
 test('detached CLI follows Store package changes and repairs incomplete copies', {skip:process.platform !== 'win32'}, async t => {
@@ -117,6 +118,8 @@ test('each new client reads a rotated endpoint and authenticates without putting
 
 test('native desktop alone owns the server, regardless of port records and launch order',async t=>{
   const {root,snapshot}=await setup(t);
+  assert.equal(desktopMode({...snapshot,unknownDesktop:true}).identityPending,true);
+  assert.equal(desktopMode({...snapshot,unknownDesktop:true,desktopRoots:[root,{pid:99}]}).identityPending,false);
   assert.equal(desktopMode({...snapshot,nativeSession:null},30218,root).mode,'independent');
   assert.equal(desktopMode({...snapshot,desktopRoots:[{...root,startedAt:new Date().toISOString()}],nativeSession:null}).mode,'unknown');
   assert.equal(desktopMode({...snapshot,desktopRoots:[],nativeSession:null}).mode,'closed');
@@ -142,8 +145,10 @@ for(const desktopFirst of [true,false]) test('host attaches, disconnects and res
   const tmp=http.createServer();tmp.listen(0,'127.0.0.1');await once(tmp,'listening');
   const port=tmp.address().port;await new Promise(resolve=>tmp.close(resolve));
   let connected=desktopFirst,auth=true,launches=0,desktopPackagePath='ChatGPT.exe';
+  const identityChecks = [];
   const host=await startHost({root,dataDir:dir,port,bridgePort,codexHome:path.join(dir,'home'),linkEntry:'test',pollMs:60000,
     inspector:async()=>({
+      unknownDesktop: identityChecks.shift() ?? false,
       processes:[identity,service,...(connected?snapshot.processes:[])],
       desktopRoots:connected?snapshot.desktopRoots:[],desktopPackagePath,
       connections:[{pid:service.pid,state:'Listen',localAddress:'127.0.0.1',localPort:bridgePort},...(connected?snapshot.connections:[])],
@@ -172,11 +177,34 @@ for(const desktopFirst of [true,false]) test('host attaches, disconnects and res
   assert.equal(desktopEndpoint(native).url,url+'/');
   const revision=desktopEndpoint(native).revision;
   assert.match(revision,/^[a-f0-9]{32}$/);
-  await control('retry');
+  // A transient path lookup failure during polling must not drop the endpoint.
+  identityChecks.push(true, true, false);
+  assert.equal((await control('retry')).canWrite,true);
+  assert.equal(identityChecks.length, 0);
   assert.equal(desktopEndpoint(native).revision,revision);
   desktopPackagePath='updated/ChatGPT.exe';
   await control('retry');
-  assert.notEqual(desktopEndpoint(native).revision,revision);
+  const updatedRevision = desktopEndpoint(native).revision;
+  assert.notEqual(updatedRevision,revision);
+  if (!desktopFirst) {
+    const gate = path.join(saved, 'host-state.json');
+    // Let the host's 500 ms process snapshot expire before the live write check.
+    await new Promise(resolve => setTimeout(resolve, 550));
+    identityChecks.push(true, false);
+    await assertWriteAllowed(gate);
+    assert.equal(identityChecks.length, 0);
+    assert.equal(desktopEndpoint(native).revision, updatedRevision);
+
+    identityChecks.push(true, true, true, true, false);
+    const paused = await control('retry');
+    assert.equal(paused.canWrite, false);
+    assert.equal(paused.desktop.identityPending, true);
+    assert.equal(identityChecks.length, 1);
+    assert.throws(() => desktopEndpoint(native));
+    const waiting = assertWriteAllowed(gate);
+    assert.equal((await control('retry')).canWrite, true);
+    await waiting;
+  }
   assert.match((await control('shutdownAll')).error,/任务正在运行/);
   assert.equal((await control('checkWrite')).canWrite,true);
   auth=false;
