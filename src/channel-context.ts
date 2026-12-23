@@ -32,7 +32,7 @@ export const CHANNEL_INSTRUCTIONS = [
 ].join('\n');
 
 export function isBotAdmin(config: Partial<BridgeConfig>, actorId: string) {
-  return !!actorId && actorId === config.adminId && config.allowedActors?.includes(actorId) === true;
+  return !!actorId && actorId === config.adminId;
 }
 
 export function messageChannel(message: InboundMessage, config: Partial<BridgeConfig> = {}): {

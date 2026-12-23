@@ -213,7 +213,6 @@ time,.duration,.recent,.timing { font-variant-numeric: tabular-nums; white-space
 .menu button.primary:not(.destructive) { color: var(--blue) }
 .hint { margin-top: 18px; gap: 8px; font-size: 12.5px }
 .tag { padding: 1px 6px; border-radius: 5px; background: #eef3fc; font-size: 11.5px; color: #3e65ac }
-.tag.admin { display: inline-flex; align-items: center; gap: 3px; color: var(--blue); background: var(--tint) }
 .empty,.welcome {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
 }
@@ -525,3 +524,25 @@ div[role=alert],span[role=alert] { color: var(--red); background: #fff0ef }
   .compatibility-details > div { grid-template-columns: 16px 1fr; row-gap: 3px }
   .compatibility-details span { grid-column: 2 }
 }
+
+.group-admin { border-bottom: 1px solid var(--line) }
+.group-admin .setting-row { gap: 8px; padding: 16px 2px }
+.group-admin .setting-row > svg { align-self: flex-start; margin-top: 3px }
+.group-admin strong,.admin-options .tag { flex: none }
+.group-admin .row { gap: 14px }
+.group-admin .row span { color: #43526b }
+.group-admin .setting-row > button { height: 32px }
+.admin-picker { display: grid; gap: 13px; grid-template-columns: minmax(0,1fr) }
+.admin-options { overflow: auto; max-height: min(300px, 40vh); overscroll-behavior: contain; scrollbar-width: thin }
+.admin-options.many { height: min(240px, 40vh) }
+.admin-options label {
+  cursor: pointer; display: flex; gap: 10px; align-items: center; min-height: 54px; padding: 8px 12px;
+  border-radius: 9px; color: #263147;
+}
+.admin-options label:hover { background: var(--soft) }
+.admin-options label:has(:checked) { background: #f0f5ff }
+.admin-options input { cursor: pointer; width: 16px; height: 16px; flex: none; accent-color: var(--blue); margin: 0; padding: 0 }
+.admin-options input:focus-visible { outline: 2px solid #83a9fc; outline-offset: 2px }
+.admin-options p { padding: 20px 0; text-align: center }
+.admin-picker .actions { border-top: 1px solid var(--line); padding-top: 16px }
+.admin-picker .actions span { color: var(--sub); font-size: 13px }

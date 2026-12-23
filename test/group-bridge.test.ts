@@ -1081,3 +1081,41 @@ test('revoking group access while fetching context discards the response', async
     await done;
   }
 });
+
+test('a group-only administrator can manage the group and stop a peer but cannot approve their request', async t => {
+  const h = setup(t);
+  const admin = { actorId: 'ou_admin' };
+  h.store.saveConfig({ adminId: admin.actorId });
+  await h.send('default', '/disable', admin);
+  assert.equal(h.store.isAuthorized('oc_team', 'pm-user'), false);
+  await h.send('default', '/enable', admin);
+  assert.equal(h.store.isAuthorized('oc_team', 'pm-user'), true);
+  await h.send('default', '开始任务', admin);
+  assert.match(h.runs[0]!.channelInstructions!.identity!, /管理员/);
+  await h.send('default', '私聊测试', { ...admin, chatType: 'p2p', chatId: 'oc_private' });
+  assert.equal(h.runs.length, 1);
+  assert.equal(h.store.state.pendingActors[0]!.actorId, admin.actorId);
+
+  const threadId = h.store.conversation('oc_team').threadId!;
+  h.runWith(async input => {
+    input.onThread?.(threadId);
+    await input.onRequest!({ id: 'approval', kind: 'approval', title: '确认', text: '测试审批' });
+    return { threadId, text: 'done' };
+  });
+  const task = h.send('default', '请求审批', { id: 'om_peer' });
+  await tick();
+  try {
+    const request = h.bridge.pendingRequests()[0]!;
+    await h.send('default', '/approve ' + request.id, admin);
+    assert.equal(h.bridge.pendingRequests()[0]?.id, request.id);
+    await h.send('default', '/tasks', admin);
+    const stop = h.sent.at(-1)!.card.buttons!.find(button => button.command.startsWith('/stop task om_peer '));
+    assert.ok(stop);
+    await h.send('default', stop.command, admin);
+    assert.deepEqual(h.stopped, [threadId]);
+    assert.equal(h.bridge.pendingRequests().length, 0);
+  } finally {
+    if (h.bridge.pendingRequests().length) await h.bridge.stop('oc_team', undefined, 'pm-user');
+    await task;
+  }
+});

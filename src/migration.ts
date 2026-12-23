@@ -56,6 +56,7 @@ export function migrate(dir: string, selection?: string): { id: string; name: st
     }
     next.botName = selected.name;
   }
+  if (reset || next.appId !== config.appId) delete next.adminId;
   Reflect.deleteProperty(next, 'includeGroupContext');
   next.groups = Object.fromEntries((next.allowedGroups || []).map(key => [key, { mode: 'off', epoch: 1 }]));
   const previousGroups = next.allowedGroups ?? [];

@@ -28,6 +28,7 @@ export type AppState = {
   compatibility?: CompatibilityReport | null;
   codex: { available: boolean; authenticated?: boolean; version?: string; mode?: string; error?: string };
   runtime?: DesktopStatus;
+  adminCandidates?: string[];
   notificationTargets?: DesktopNotificationTarget[];
   migration?: {id:string; name:string; appId:string}[];
   groupSessions?: Record<string, { threadId:string; createdAt?:string; cwd:string; busy:boolean }>;

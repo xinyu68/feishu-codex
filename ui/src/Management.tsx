@@ -1,6 +1,6 @@
 import { useId, useState } from 'react';
 import {
-  ArrowUpRight, Ellipsis, Folder, Info, RefreshCw, RotateCcw, ShieldCheck, UserRound, UsersRound
+  ArrowUpRight, Ellipsis, Folder, Info, RefreshCw, RotateCcw, ShieldCheck, UserRound, UserRoundMinus, UsersRound
 } from 'lucide-react';
 import { CopyButton, Empty, Panel, Row, SearchBox, useConfirm, type Post, type SettingsProps } from './Controls';
 import type { Config, Profile } from './types';
@@ -56,7 +56,7 @@ export function IdentityTools({post, id, profile, group = false}: {post: Post; i
   </details>;
 }
 
-function Entry({state, post, save, id, group, recent}: SettingsProps & {
+function Entry({state, post, id, group, recent}: Omit<SettingsProps, 'save'> & {
   id: string; group: boolean; recent?: string;
 }) {
   const {config} = state;
@@ -66,30 +66,13 @@ function Entry({state, post, save, id, group, recent}: SettingsProps & {
   const session = group ? state.groupSessions?.[id] : undefined;
   const profile = group ? config.groups?.[id] : config.actors?.[id];
   const enabled = group ? !!config.allowedGroups?.includes(id) : config.allowedActors.includes(id);
-  const isAdmin = !group && enabled && config.adminId === id;
   const pending = !group && state.pendingActors.find(p => p.actorId === id);
   const name = group ? groupName(config, id) : person(config, id);
   const access = group ? enabled ? '已启用' : '未启用' : enabled ? '已授权' : '待授权';
   const badge = <span className={'grant ' + (enabled ? 'enabled' : group ? '' : 'pending')}>{access}</span>;
   const sessionName = session ? '[群聊] ' + name : enabled ? '等待首次提问' : '尚未创建会话';
-  const tags = !group && <>
-    {isAdmin && <span className="tag admin"><ShieldCheck size={13}/>管理员</span>}
-    {config.desktopNotificationTarget?.actorId === id && <span className="tag">默认通知接收人</span>}
-  </>;
-  const changeAdmin = async () => {
-    const previous = config.adminId ? person(config, config.adminId) : '';
-    const confirmed = await ask(isAdmin ? {
-      title: '取消「' + name + '」的管理员身份？',
-      message: '取消后，机器人将暂时没有管理员。私聊授权和默认通知接收人保持不变。',
-      confirm: '确认取消', danger: true
-    } : {
-      title: '将「' + name + '」设为管理员？',
-      message: (previous ? '「' + previous + '」将不再是管理员。' : '') +
-        '新管理员可启用或停用本群、停止他人任务，并可在群里要求 Codex 修改文件和执行命令。默认通知接收人保持不变。',
-      confirm: '确认设置'
-    });
-    if (confirmed) await save({adminId: isAdmin ? '' : id});
-  };
+  const receivesNotifications = !group && enabled && config.desktopNotificationTarget?.actorId === id;
+  const tags = receivesNotifications && <span className="tag">默认通知接收人</span>;
   const changeGroup = async () => {
     if (await ask({
       title: (enabled ? '停用' : '启用') + '「' + name + '」？',
@@ -101,12 +84,14 @@ function Entry({state, post, save, id, group, recent}: SettingsProps & {
   const grant = async (allow: boolean, setup = false) => {
     const confirmed = await ask(allow ? {
       title: '允许「' + name + '」私聊' + (setup ? '并设为管理员？' : '？'),
-      message: (setup ? '该账号还将成为默认通知接收人。' : '') +
+      message: (setup ? '该账号将成为所有群共用的机器人管理员和默认通知接收人。' : '') +
         '群聊的只读限制不适用于私聊。该账号可查看 Codex 历史会话、读写本机文件和执行命令，可能接触你的隐私。请只授权你完全信任的人。',
       confirm: setup ? '确认设置' : '确认授权', danger: true
     } : {
       title: enabled ? '撤销授权？' : '拒绝申请？',
-      message: '「' + name + '」将无法通过私聊使用机器人。群聊权限不受影响。',
+      message: '「' + name + '」将无法通过私聊使用机器人。' +
+        (config.adminId === id ? '该账号仍是所有群的机器人管理员，可在「群聊」中取消。' : '群聊权限不受影响。') +
+        (receivesNotifications ? '默认通知将暂停发送，可在「对话与通知」中更换接收人。' : ''),
       confirm: enabled ? '确认撤销' : '确认拒绝', danger: true
     });
     if (confirmed) await post('actors', {actorId: id, allow, setup});
@@ -143,7 +128,6 @@ function Entry({state, post, save, id, group, recent}: SettingsProps & {
     <button className="ghost icon more" aria-label={name + '的更多操作'} popoverTarget={menuId}><Ellipsis size={18}/></button>
     <div popover="auto" id={menuId} className="menu" onClick={e => e.currentTarget.hidePopover()}>
       <button onClick={() => setOpen(true)}>查看详情</button>
-      {!group && enabled && <button onClick={changeAdmin}>{isAdmin ? '取消管理员' : '设为管理员'}</button>}
       {openSession}{change}
     </div>
     {open && <Panel title={group ? '群聊详情' : '私聊账号详情'} close={() => setOpen(false)}>
@@ -159,8 +143,8 @@ function Entry({state, post, save, id, group, recent}: SettingsProps & {
           detail={group ? '启用后，全群成员可 @机器人 提问。需要补充其他群消息时，请先引用原消息。' : pending ? '申请于 ' + stamp(pending.lastSeenAt) : undefined}>
           <div className="actions">{change}</div>
         </Row>
-        {pending && !enabled && !config.adminId && pending.chatId.startsWith('oc_') &&
-          <Row title="首次设置" detail="同时允许该账号私聊。">
+        {pending && !config.allowedActors.length && !config.adminId && !config.desktopNotificationTarget && pending.chatId.startsWith('oc_') &&
+          <Row title="首次设置" detail="同时允许私聊、管理所有群并接收默认通知。">
             <button onClick={() => grant(true, true)}>设为管理员并接收通知</button>
           </Row>}
       </section>
@@ -185,11 +169,7 @@ export function Access({state, post, save, connected, syncing}: SettingsProps & 
   const [group, setGroup] = useState(true);
   const [query, setQuery] = useState('');
   const groups = [...new Set([...(state.pendingGroups || []).map(g => g.chatId), ...Object.keys(config.groups || {}), ...(config.allowedGroups || [])])];
-  const actors = [...new Set([
-    ...pendingActors.map(a => a.actorId),
-    ...config.allowedActors.filter(id => id === config.adminId),
-    ...config.allowedActors
-  ])];
+  const actors = [...new Set([...pendingActors.map(a => a.actorId), ...config.allowedActors])];
   const items = group ? groups : actors;
   const last = new Map<string, string>();
   for (const task of state.operations || []) {
@@ -218,13 +198,88 @@ export function Access({state, post, save, connected, syncing}: SettingsProps & 
         </button>}
       </div>
     </div>
+    {group && <GroupAdmin state={state} save={save}/>}
     {ids.length > 0 ? <>
       <div className="column-labels"><span>{group ? '群聊与会话' : '私聊账号'}</span><span>最近使用</span><span>状态</span></div>
-      {ids.map(id => <Entry key={id} state={state} post={post} save={save} id={id} group={group} recent={last.get(id)}/>)}
+      {ids.map(id => <Entry key={id} state={state} post={post} id={id} group={group} recent={last.get(id)}/>)}
     </> : <Empty title={items.length ? '没有匹配的结果' : group ? '暂无群聊' : '暂无私聊账号'} icon={group ? UsersRound : UserRound}>
       {items.length ? <button onClick={() => setQuery('')}>清空搜索</button>
         : <p>{group ? '机器人进群后，群聊会自动出现在这里，默认未启用。' : '在飞书私聊一次机器人，就可以在这里授权。'}</p>}
     </Empty>}
     {group && <p className="hint"><Info size={15}/>普通成员的操作限制依赖模型判断，仍可能影响本机。请仅启用可信群聊。</p>}
   </div>;
+}
+
+function GroupAdmin({state, save}: Pick<SettingsProps, 'state' | 'save'>) {
+  const {config, adminCandidates = []} = state;
+  const current = config.adminId || '';
+  const [selected, setSelected] = useState<string>();
+  const [query, setQuery] = useState('');
+  const [saving, setSaving] = useState(false);
+  const nameCounts = new Map<string, number>();
+  for (const id of adminCandidates) {
+    const name = person(config, id);
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
+  const display = (id: string) => {
+    const name = person(config, id);
+    return (nameCounts.get(name) ?? 0) > 1 ? name + ' · ' + id.slice(-6) : name;
+  };
+  const keyword = query.trim().toLowerCase();
+  const matches = keyword ? adminCandidates.filter(id => [display(id), config.actors?.[id]?.name]
+    .some(name => name?.toLowerCase().includes(keyword))) : adminCandidates;
+  const removing = selected === '' && !!current;
+  const canSave = removing || (selected !== undefined && selected !== current && matches.includes(selected));
+  const close = () => { if (!saving) setSelected(undefined); };
+  return <>
+    <div className="group-admin">
+      <Row icon={ShieldCheck} title={<div className="row">
+        <strong>{current ? '机器人管理员' : '暂未设置管理员'}</strong>
+        {current && <span className="ellipsis" title={display(current)}>{display(current)}</span>}
+      </div>} detail="所有群聊共用，可启用或停用机器人、停止他人任务和修改文件。">
+        <button aria-haspopup="dialog" onClick={() => { setQuery(''); setSelected(current); }}>设置</button>
+      </Row>
+    </div>
+    {selected !== undefined && <Panel kind="modal" title="选择机器人管理员" close={close}>
+      <div className="admin-picker">
+        <SearchBox label="搜索姓名或备注" value={query} change={setQuery}/>
+        <div className={adminCandidates.length >= 4 ? 'admin-options many' : 'admin-options'} role="radiogroup" aria-label="机器人管理员">
+          <label>
+            <span className="avatar" aria-hidden="true"><UserRoundMinus size={18}/></span>
+            <span className="grow">不设置管理员</span>
+            <input type="radio" name="group-admin" checked={selected === ''} onChange={() => setSelected('')} disabled={saving}/>
+          </label>
+          {matches.map(id => {
+            const name = display(id);
+            const profile = config.actors?.[id];
+            return <label key={id}>
+              <Avatar name={name} profile={profile}/>
+              <span className="grow">
+                <span className="ellipsis" title={name}>{name}</span>
+                {profile?.alias && profile.name && <small className="ellipsis">{profile.name}</small>}
+              </span>
+              {id === current && <span className="tag">当前管理员</span>}
+              <input type="radio" name="group-admin" aria-label={name} checked={selected === id}
+                onChange={() => setSelected(id)} disabled={saving}/>
+            </label>;
+          })}
+          {!matches.length && <p>{keyword ? '没有匹配的账号' : '暂无可选账号'}</p>}
+        </div>
+        {!adminCandidates.some(id => id !== current) &&
+          <p>要添加其他账号，请让对方私聊机器人或在已启用的群里 @机器人 提问，无需授权私聊。</p>}
+        <p aria-live="polite">{removing
+          ? '所有群聊将暂时没有机器人管理员。已启用的群聊、私聊授权和默认通知接收人保持不变。'
+          : '管理员可在所有群里启用或停用机器人、停止他人任务，并让 Codex 修改文件和执行命令。私聊授权和默认通知接收人保持不变。'}</p>
+        <div className="actions end">
+          {canSave && selected && <span className="grow ellipsis" title={display(selected)}>{current ? '更换为' : '设为'} {display(selected)}</span>}
+          <button onClick={close} disabled={saving}>取消</button>
+          <button className="primary" disabled={!canSave || saving} onClick={async () => {
+            setSaving(true);
+            if (await save({adminId: selected})) setSelected(undefined);
+            setSaving(false);
+          }}>{saving ? '保存中…' : '确认设置'}</button>
+        </div>
+      </div>
+    </Panel>}
+  </>;
 }

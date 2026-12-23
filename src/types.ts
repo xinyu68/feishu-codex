@@ -63,6 +63,8 @@ export type InboundMessage = {
 export type CardButton = { label: string; command: string; primary?: boolean };
 export type MessageCard = {
   title: string; text: string; tone?: 'blue' | 'green' | 'orange' | 'red'; buttons?: CardButton[];
+  /** The conversation associated with this reply's switch button. */
+  sessionTitle?: string;
   /** Bridge-resolved recipient identity; never inferred from display names or model text. */
   mention?: { openId: string };
 };

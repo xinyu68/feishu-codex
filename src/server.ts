@@ -318,7 +318,8 @@ export async function startServer(options: { port?: number; dataDir?: string; co
             codex: { ...codexStatus, mode: runtime.mode },
             runtime: readDesktopRuntimeStatus(gateFile),
             stats: { messagesToday: store.state.dailyMessages[localDay()] ?? 0, totalTurns: store.state.totalTurns },
-            pendingActors: store.state.pendingActors, pendingGroups: store.state.pendingGroups, groupsSyncedAt: store.state.groupsSyncedAt,
+            pendingActors: store.state.pendingActors, adminCandidates: store.adminCandidates(),
+            pendingGroups: store.state.pendingGroups, groupsSyncedAt: store.state.groupsSyncedAt,
             migration: store.choices, notificationTargets: store.notificationTargets(),
             groupSessions: bridge.groupSessions(), operations: records.list(),
             activeWork: bridge.hasActiveWork() || messageSender.hasPending(), logs: store.state.logs
@@ -410,7 +411,7 @@ export async function startServer(options: { port?: number; dataDir?: string; co
           if (changingConnection) throw new UserError('连接状态正在更新，请稍后重试。', 409);
           const patch = validateConfig(body);
           if (body.adminId !== undefined) {
-            if (body.adminId !== '' && (typeof body.adminId !== 'string' || !store.config.allowedActors.includes(body.adminId))) throw new UserError('请从已授权账号选择管理员');
+            if (body.adminId !== '' && (typeof body.adminId !== 'string' || !store.adminCandidates().includes(body.adminId))) throw new UserError('请从当前机器人的可选账号中选择管理员');
             patch.adminId = String(body.adminId) || undefined;
           }
           const credentialsChanged = (patch.appId !== undefined && patch.appId !== store.config.appId) || Boolean(patch.appSecret && patch.appSecret !== store.config.appSecret);
@@ -418,7 +419,7 @@ export async function startServer(options: { port?: number; dataDir?: string; co
           const appChanged = patch.appId !== undefined && patch.appId !== store.config.appId;
           if (appChanged) {
             if (!patch.appSecret) patch.appSecret = '';
-            patch.allowedActors = []; patch.allowedGroups = [];
+            patch.allowedActors = []; patch.allowedGroups = []; patch.adminId = undefined;
           }
           if (patch.allowedGroups?.some(id => store.state.departedGroupNames?.[id])) throw new UserError('机器人已不在该群，请重新同步群聊。', 409);
           for (const key of ['desktopNotificationTarget'] as const) {
@@ -450,14 +451,20 @@ export async function startServer(options: { port?: number; dataDir?: string; co
           requireBot(botId);
           if (!/^ou_[\w-]+$/.test(actorId)) throw new UserError('飞书账号 ID 或授权操作无效。');
           if (body.alias !== undefined || body.refresh === true) {
-            if (!store.config.allowedActors.includes(actorId) && !store.state.pendingActors.some(a => a.actorId === actorId)
+            if (store.config.adminId !== actorId && !store.config.allowedActors.includes(actorId) && !store.state.pendingActors.some(a => a.actorId === actorId)
                 && !Object.values(store.state.operations).some(op => op.actorId === actorId)) throw new UserError('未找到该账号。');
             if (body.alias !== undefined) store.updateActor(actorId, { alias: validateString(body.alias, '用户备注', 80) });
             const found = body.refresh !== true || await bridge.refreshActor(actorId, true);
             return json(response, { ok: true, warning: found ? undefined : '未获取到飞书姓名，请检查通讯录权限或设置本地备注。' });
           }
           if (typeof body.allow !== 'boolean') throw new UserError('飞书账号 ID 或授权操作无效。');
-          if (body.setup && (!body.allow || store.config.adminId || !store.state.pendingActors.some(a => a.actorId === actorId && /^oc_[\w-]+$/.test(a.chatId)))) throw new UserError('请从私聊申请中选择管理员。');
+          if (body.setup) {
+            if (changingConnection || store.config.allowedActors.length || store.config.adminId || store.config.desktopNotificationTarget) {
+              throw new UserError('首次设置已不可用，请刷新后分别设置私聊、管理员和通知接收人。', 409);
+            }
+            if (!body.allow || !store.state.pendingActors.some(a => a.actorId === actorId && (a.botId ?? 'default') === botId
+              && /^oc_[\w-]+$/.test(a.chatId) && !store.isGroup(a.chatId))) throw new UserError('请从私聊申请中选择管理员。');
+          }
           store.authorize(actorId, body.allow, botId, body.setup === true);
           return json(response, { ok: true });
         }

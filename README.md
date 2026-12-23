@@ -23,7 +23,7 @@
 
 > Continue your local Codex conversations from Feishu. Review progress on your phone and pick up the same thread on Windows.
 
-已安装旧版的用户可以在应用内点击「检查更新」。[查看 v1.0.16 的变化](CHANGELOG.md#1016--2026-12-22)。以下截图使用演示数据。
+已安装旧版的用户可以在应用内点击「检查更新」。[查看 v1.0.17 的变化](CHANGELOG.md#1017--2026-12-23)。以下截图使用演示数据。
 
 ![运行记录，按群聊、发起人或任务内容查找，并查看耗时和结果](docs/images/records.png)
 

@@ -829,3 +829,22 @@ test('group replies use the original message endpoint, keep UUID on retry and pr
   assert.equal(calls[2].data.reply_in_thread,true);
   assert.equal(calls[2].data.msg_type,'post');
 });
+
+test('private answers omit the header and pair a plain session name with one signed switch button', () => {
+  const sessionTitle = '修复 **卡片** <at id=all></at>';
+  const switchButton = { label: '切换到此会话', command: '/return answer' };
+  const fullButton = { label: '查看完整回复', command: '/result answer' };
+  for (const buttons of [[switchButton], [fullButton, switchButton]]) {
+    const card = renderCard({ title: '', text: '回答', sessionTitle, buttons }, 'oc_chat', 'secret') as any;
+    assert.equal('header' in card, false);
+    assert.deepEqual(card.elements.map((e: any) => e.tag), buttons.length === 1
+      ? ['markdown', 'hr', 'div'] : ['markdown', 'action', 'hr', 'div']);
+    if (buttons.length === 2) assert.deepEqual(card.elements[1].actions.map((b: any) => b.value.command), ['/result answer']);
+    const footer = card.elements.at(-1);
+    assert.deepEqual(footer.text, { tag: 'plain_text', content: '💬 ' + sessionTitle, lines: 1 });
+    assert.equal(footer.extra.text.content, switchButton.label);
+    const event = { context: { open_message_id: 'om_answer', open_chat_id: 'oc_chat' }, operator: { open_id: 'ou_actor' },
+      action: { tag: 'button', value: footer.extra.value } };
+    assert.equal(parseCardEvent(event, 'secret')?.text, switchButton.command);
+  }
+});

@@ -116,7 +116,8 @@ export class Store {
           enabledAt: enabled ? next.groups[id]?.enabledAt ?? Date.now() : undefined };
       }
     }
-    if (!next.allowedActors.includes(next.adminId ?? '')) delete next.adminId;
+    // An open_id belongs to one app. A failed credential swap restores the original config explicitly.
+    if (next.appId !== this.config.appId && !Object.hasOwn(patch, 'adminId')) delete next.adminId;
     this.initializeNotificationTarget(next);
     this.atomicWrite('config.json', next);
     this.config = next;
@@ -475,6 +476,17 @@ export class Store {
     }
     Object.assign(this.state, { operations, expiredTaskKeys });
     this.emit();
+  }
+  adminCandidates(): string[] {
+    const ids = new Set(this.config.allowedActors);
+    if (this.config.adminId) ids.add(this.config.adminId);
+    for (const { actorId, chatId, botId } of this.state.pendingActors) {
+      if ((botId ?? DEFAULT_BOT_ID) === DEFAULT_BOT_ID && (chatId === actorId || /^oc_[\w-]+$/.test(chatId)) && !this.isGroup(chatId)) ids.add(actorId);
+    }
+    for (const op of Object.values(this.state.operations)) {
+      if (op.source === 'feishu' && /^oc_[\w-]+$/.test(op.chatId) && this.isGroup(op.chatId)) ids.add(op.actorId);
+    }
+    return [...ids].filter(id => typeof id === 'string' && /^ou_[\w-]+$/.test(id));
   }
 }
 

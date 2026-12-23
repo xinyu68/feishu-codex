@@ -87,8 +87,10 @@ export function Row({title, detail, children, icon: Icon}: {
 export function SearchBox({value, change, label}: {value: string; change: (next: string) => void; label: string}) {
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
+    if (ref.current?.closest('dialog[open]')) ref.current.focus();
     function focusSearch(event: KeyboardEvent) {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k'
+        && (!document.querySelector('dialog[open]') || ref.current?.closest('dialog[open]'))) {
         event.preventDefault();
         ref.current?.focus();
       }

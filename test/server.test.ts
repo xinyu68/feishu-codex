@@ -182,6 +182,7 @@ test('invalid replacement leaves the old listener intact; failed new socket rest
     }; },
   });
   assert.equal((await h.request('/api/connection', { enabled: true })).status, 200);
+  h.app.store.saveConfig({ adminId: 'ou_group_only' });
   const invalid = await h.request('/api/credentials', { appId: newId, appSecret: 'invalid' });
   assert.equal(invalid.status, 503);
   assert.deepEqual(events, [`start:${oldId}`, `verify:${newId}`]);
@@ -195,6 +196,7 @@ test('invalid replacement leaves the old listener intact; failed new socket rest
   assert.equal(h.app.store.config.appId, oldId);
   assert.equal(h.app.store.config.appSecret, h.secret);
   assert.equal(h.app.store.config.enabled, true);
+  assert.equal(h.app.store.config.adminId, 'ou_group_only');
   assert.equal((await (await fetch(`${h.base}/api/state`)).json() as any).connection.status, 'connected');
 });
 
@@ -338,12 +340,15 @@ for (const previousAppId of ['', 'cli_1234567890abcdef']) test(
       }; },
     });
     h.app.store.saveConfig({ appId: previousAppId, appSecret: previousAppId ? 'old-secret' : '', allowedActors: ['ou_old'], allowedGroups: ['oc_old'] });
+    h.app.store.saveConfig({ adminId: 'ou_old' });
     h.app.store.conversation('oc_old', 'ou_old', undefined, 'group').threadId = 'old-thread';
     const response = await h.request('/api/credentials', { appId, appSecret: 'new-secret' });
     assert.equal(response.status, 200, await response.clone().text());
     assert.equal(h.app.store.state.conversations.oc_old, undefined);
     assert.deepEqual(h.app.store.config.allowedActors, []);
     assert.deepEqual(h.app.store.config.allowedGroups, []);
+    assert.equal(h.app.store.config.adminId, undefined);
+    assert.deepEqual(h.app.store.adminCandidates(), []);
   });
 
 test('directory identity cache, one-step first authorization and manual alias preserve the real account',async t=>{
@@ -366,7 +371,10 @@ test('directory identity cache, one-step first authorization and manual alias pr
   assert.equal(store.actorName('ou_member'),'本地备注');
   bridge.transport=undefined;
   await h.request('/api/actors',{actorId:'ou_member',allow:false});
-  assert.equal(store.config.adminId,undefined);
+  assert.equal(store.config.adminId,'ou_member');
+  assert.equal(store.isAuthorized('oc_dm','ou_member','p2p'),false);
+  assert.deepEqual(store.notificationTargets(),[]);
+  assert.deepEqual(new Store(h.directory).adminCandidates(),['ou_member']);
 });
 
 test('records recover only exact unambiguous user turns and never execute them',async t=>{
@@ -651,4 +659,55 @@ test('permission checks run in the background, coalesce, and never expose creden
   await h.request('/api/connection', { enabled: false });
   assert.equal((await state()).permissionCheck, undefined);
   assert.equal((await check()).status, 409);
+});
+
+test('administrator choices are known Feishu users and do not grant private or notification access', async t => {
+  const h = await fixture(t);
+  const { store } = h.app;
+  store.pendingActor('ou_owner', 'oc_dm');
+  store.authorize('ou_owner', true);
+  const originalTarget = store.config.desktopNotificationTarget;
+  assert.equal(originalTarget?.actorId, 'ou_owner');
+  store.pendingActor('ou_pending', 'oc_pending');
+  store.pendingActor('ou_foreign', 'oc_foreign', 'other');
+  store.updateActor('ou_cached', { name: '仅有缓存' });
+  store.authorizeGroup('default', 'oc_team', true);
+  for (const actorId of ['ou_member', 'not-a-user', 'ou_owner']) {
+    store.operation(actorId, { actorId, chatId: 'oc_team', source: 'feishu', status: 'completed' });
+  }
+  store.operation('local', { actorId: 'ou_local', chatId: 'oc_team', source: 'management' });
+  store.operation('old', { actorId: 'ou_revoked', chatId: 'oc_old_private', source: 'feishu' });
+  const state = await (await fetch(h.base + '/api/state')).json() as { adminCandidates: string[] };
+  assert.deepEqual(state.adminCandidates.sort(), ['ou_member', 'ou_owner', 'ou_pending']);
+  const choose = (adminId: string) => h.request('/api/config', { adminId }, 'PUT');
+  for (const actor of ['not-a-user', 'ou_cached', 'ou_foreign', 'ou_local', 'ou_revoked']) {
+    assert.equal((await choose(actor)).status, 400);
+  }
+  assert.equal((await choose('ou_pending')).status, 200);
+  assert.equal(store.state.pendingActors.some(a => a.actorId === 'ou_pending'), true);
+  await h.request('/api/actors', { actorId: 'ou_pending', allow: false });
+  assert.equal(store.config.adminId, 'ou_pending');
+  assert.equal((await choose('ou_member')).status, 200);
+  assert.equal(store.config.adminId, 'ou_member');
+  assert.equal(store.isAuthorized('oc_other', 'ou_member', 'p2p'), false);
+  assert.equal((await choose('')).status, 200);
+  assert.equal(store.config.adminId, undefined);
+  assert.deepEqual(store.config.allowedActors, ['ou_owner']);
+  assert.deepEqual(store.config.allowedGroups, ['oc_team']);
+  assert.deepEqual(store.config.desktopNotificationTarget, originalTarget);
+});
+
+test('a stale first setup cannot replace an existing authorization or notification recipient', async t => {
+  const h = await fixture(t);
+  const { store } = h.app;
+  store.pendingActor('ou_new', 'oc_new');
+  const setup = () => h.request('/api/actors', { actorId: 'ou_new', allow: true, setup: true });
+  store.authorize('ou_owner', true);
+  assert.equal((await setup()).status, 409);
+  store.conversation('oc_owner', 'ou_owner', undefined, 'p2p');
+  store.authorize('ou_owner', false);
+  assert.equal((await setup()).status, 409);
+  assert.equal(store.config.desktopNotificationTarget?.actorId, 'ou_owner');
+  assert.deepEqual(store.config.allowedActors, []);
+  assert.equal(store.config.adminId, undefined);
 });

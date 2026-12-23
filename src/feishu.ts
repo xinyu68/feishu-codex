@@ -340,17 +340,24 @@ export function renderCard(card: MessageCard, chatId: string, secret: string): o
     }
     elements.unshift({ tag: 'markdown', content: `<at id=${card.mention.openId}></at>` });
   }
-  const buttons = (card.buttons ?? []).filter(button => isAllowedCommand(button.command));
+  const buttons = (card.buttons ?? []).filter(button => isAllowedCommand(button.command)).map(button => ({
+    tag: 'button', text: { tag: 'plain_text', content: button.label }, type: button.primary ? 'primary' : 'default',
+    value: { command: button.command, signature: actionSignature(secret, chatId, button.command) },
+  }));
+  const switchButton = card.sessionTitle && buttons.find(button => button.value.command.startsWith('/return '));
+  const actions = switchButton ? buttons.filter(button => button !== switchButton) : buttons;
   // At most five buttons per action row, as required by the Feishu card schema.
-  for (let index = 0; index < buttons.length; index += 5) {
-    elements.push({ tag: 'action', actions: buttons.slice(index, index + 5).map(button => ({
-      tag: 'button', text: { tag: 'plain_text', content: button.label }, type: button.primary ? 'primary' : 'default',
-      value: { command: button.command, signature: actionSignature(secret, chatId, button.command) },
-    })) });
+  for (let index = 0; index < actions.length; index += 5) {
+    elements.push({ tag: 'action', actions: actions.slice(index, index + 5) });
+  }
+  if (switchButton) {
+    elements.push({ tag: 'hr' }, {
+      tag: 'div', text: { tag: 'plain_text', content: `💬 ${card.sessionTitle}`, lines: 1 }, extra: switchButton,
+    });
   }
   return {
     config: { wide_screen_mode: true, update_multi: true },
-    header: { template: card.tone ?? 'blue', title: { tag: 'plain_text', content: card.title } },
+    ...(card.title && { header: { template: card.tone ?? 'blue', title: { tag: 'plain_text', content: card.title } } }),
     elements,
   };
 }

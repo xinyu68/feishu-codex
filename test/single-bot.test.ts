@@ -15,7 +15,7 @@ function directory(t:test.TestContext) {
 
 test('multiple Codex applications require selection before any write, legacy group access never expands on upgrade', t=>{
   const dir=directory(t);
-  const cfg={appId:'cli_first',appSecret:'first',defaultWorkspace:dir,allowedActors:['ou_first'],allowedGroups:['oc_team'],
+  const cfg={appId:'cli_first',appSecret:'first',defaultWorkspace:dir,allowedActors:['ou_first'],adminId:'ou_first',allowedGroups:['oc_team'],
     bots:[{id:'other',name:'研发',appId:'cli_dev',appSecret:'dev',enabled:true,allowedActors:['ou_dev'],allowedGroups:['oc_team']},
       {id:'old',name:'old',engine:'hermes',appId:'cli_old',appSecret:'old'}]};
   const legacy=JSON.stringify(cfg);
@@ -35,6 +35,7 @@ test('multiple Codex applications require selection before any write, legacy gro
   assert.equal(fs.readFileSync(cfgFile,'utf8'),legacy);
   store.load('other');
   assert.equal(store.config.appId,'cli_dev');
+  assert.equal(store.config.adminId,undefined);
   assert.equal(store.config.appSecret,'dev');
   assert.equal(store.config.bots,undefined);
   assert.equal(store.conversation('oc_team').threadId,'thread2');

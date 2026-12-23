@@ -357,7 +357,7 @@ test('status exposes a completed but unconfirmed reply and preserves the saved a
   const fx = fixture(t);
   const sendCard = fx.transport.sendCard.bind(fx.transport);
   fx.transport.sendCard = async (chatId, card) => {
-    if (card.title === 'Codex') throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    if (card.buttons?.some(b => b.command.startsWith('/return '))) throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
     return sendCard(chatId, card);
   };
   await fx.send('Check lost reply', { id: 'lost-reply' });
@@ -386,7 +386,7 @@ test('status distinguishes an in-flight reply from a confirmed reply without run
   const sendCard = fx.transport.sendCard.bind(fx.transport);
   let sending = false;
   fx.transport.sendCard = async (chatId, card) => {
-    if (card.title === 'Codex') { sending = true; await acknowledged; }
+    if (card.buttons?.some(b => b.command.startsWith('/return '))) { sending = true; await acknowledged; }
     return sendCard(chatId, card);
   };
   const pending = fx.send('Generate a reply');
@@ -479,4 +479,29 @@ test('private help explains commands and preserves shortcuts without starting a 
   assert.equal(cards.at(-1)!.messageId, 'help-card');
   assert.ok(cards.at(-1)!.card.buttons?.some(b => b.command === '/help'));
   assert.equal(runs.length, 0);
+});
+
+test('private replies identify the original session and can switch back after the chat moves on', async t => {
+  const { bridge, cards, dir, runtime, send, store } = fixture(t);
+  await bridge.bind('oc_chat', dir, 'thread-1');
+  let finish!: () => void;
+  runtime.run = async input => {
+    input.onThread?.(input.threadId!);
+    await new Promise<void>(resolve => { finish = resolve; });
+    return { threadId: input.threadId!, text: '已核对' };
+  };
+  const pending = send('继续');
+  await tick();
+  await bridge.newConversation('oc_chat');
+  finish();
+  await pending;
+  const card = cards.at(-1)!.card;
+  assert.equal(card.title, '');
+  assert.equal(card.sessionTitle, '已有会话');
+  assert.equal(card.text, '已核对');
+  assert.equal(store.conversation('oc_chat').threadId, undefined);
+  const button = card.buttons![0]!;
+  assert.equal(button.label, '切换到此会话');
+  await send(button.command, { actionMessageId: 'card-1' });
+  assert.equal(store.conversation('oc_chat').threadId, 'thread-1');
 });

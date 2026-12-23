@@ -145,11 +145,15 @@ test('first commentary creates one card and the confirmed result updates that sa
   fx.runs[0]!.onProgress?.('   '); await tick();
   assert.equal(fx.sends.length, 0, 'empty commentary must not create a placeholder card');
   const progress = await emitProgress(fx);
+  assert.equal(progress.card.title, '正在处理');
   assert.equal(progress.card.text, '正在核对结果');
   assert.deepEqual(fx.recalls, []);
   finish.resolve(); await turn;
   assert.equal(fx.sends.length, 1);
-  assertFinalCard(fx, progress.messageId);
+  const final = assertFinalCard(fx, progress.messageId);
+  assert.equal(final.card.title, '');
+  assert.equal(final.card.sessionTitle, '长任务');
+  assert.match(final.card.buttons![0]!.command, /^\/return /);
   assert.deepEqual(fx.recalls, []); assert.deepEqual(fx.completed, ['om_long']);
   assert.deepEqual(Object.values(fx.store.state.deliveries).map(delivery => delivery.status), ['sent']);
 });
@@ -279,7 +283,10 @@ test('long answers send every segment with no lost or duplicated content', async
   fx.runtime.run = async input => { input.onThread?.('thread-a'); return { threadId: 'thread-a', text: answer }; };
   await fx.send('长回复');
   assert.equal(fx.texts.map(t=>t.replace(/^\d+\/\d+\n/, '')).join(''), answer);
-  assert.ok(fx.sends.some(s=>s.card.buttons?.some(b=>b.command.startsWith('/result '))));
+  const summary = fx.sends[0]!.card;
+  assert.equal(summary.title, '');
+  assert.equal(summary.sessionTitle, '长回复');
+  assert.deepEqual(summary.buttons?.map(b => b.command.split(' ')[0]), ['/result', '/return']);
 });
 
 test('shared inputs with a local participant use one card and one completion reaction', async t => {

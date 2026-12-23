@@ -843,6 +843,7 @@ export class Bridge {
     const client = this.transport;
     const actors = new Set([...this.store.config.allowedActors, ...this.store.state.pendingActors.map(a => a.actorId),
       ...Object.values(this.store.state.operations).filter(o => o.source === 'feishu').map(o => o.actorId)]);
+    if (this.store.config.adminId) actors.add(this.store.config.adminId);
     for (const actor of actors) {
       if (client !== this.transport || this.closing) return;
       await this.refreshActor(actor);
@@ -1118,7 +1119,6 @@ export class Bridge {
     const chatId = message.chatId;
     const runtime = this.codex;
     const transport = message.localOnly || chatId === 'local-preview' ? undefined : this.transport;
-    const roleName = this.store.config.botName || 'Codex';
     const groupTask = this.store.isGroup(chatId);
     const canReply = () => !this.closing && this.store.isAuthorized(chatId, message.actorId)
       && (!groupTask || this.isCurrentTarget(conversation));
@@ -1156,7 +1156,7 @@ export class Bridge {
       if (!existing && create && this.store.config.progress && !this.store.state.deliveries[key]) {
         existing = new TaskProgress({
           transport, chatId,
-          card: { title: `${roleName} 正在处理`, text: '', buttons: [{ label: '停止', command: stopCommand }] },
+          card: { title: '正在处理', text: '', buttons: [{ label: '停止', command: stopCommand }] },
           canShow: () => !this.closing && this.store.config.progress
             && ((!queue.cancelled && this.store.isAuthorized(chatId, message.actorId)) || hasContinuingTurn()),
           log: text => this.store.log('warn', text)
@@ -1297,16 +1297,18 @@ export class Bridge {
           const row = this.recordResult(chatId, message.actorId, result.threadId, result.turnId || message.id, conversation.cwd, text, conversation.title, message.id);
           const group = this.store.isGroup(chatId);
           const options = { replyTo: group ? message.id : undefined, replyInThread: message.inThread, canSend: canReply };
-          const first: MessageCard = { title: queue.cancelled ? '已停止' : roleName, text, tone: queue.cancelled ? 'orange' : 'green' };
+          const switchButton = { label: '切换到此会话', command: '/return ' + row.id };
+          const first: MessageCard = queue.cancelled
+            ? { title: '已停止', text, tone: 'orange' }
+            : { title: '', text, sessionTitle: excerpt(row.title.replace(/\s+/g, ' ').trim() || '未命名会话', 48), buttons: [switchButton] };
           const link = (id: string) => this.linkResult(row, id);
           if (!group && text.length <= 2500 && fitsCard(first)) {
-            if (!queue.cancelled) first.buttons = [{ label: '切换到此会话', command: '/return ' + row.id }];
             deliveredMessageId = progress ? await progress.deliver(first, options) : await transport.sendCard(chatId, first, options);
             link(deliveredMessageId);
           } else {
             if (!group) {
-              const summary: MessageCard = { ...first, title: queue.cancelled ? '已停止' : '任务已完成', text: excerpt(text, 240) + '\n\n完整回复见下方消息。',
-                buttons: [{ label: '查看完整回复', command: '/result ' + row.id }, { label: '切换到此会话', command: '/return ' + row.id }] };
+              const summary: MessageCard = { ...first, text: excerpt(text, 240) + '\n\n完整回复见下方消息。',
+                buttons: [{ label: '查看完整回复', command: '/result ' + row.id }, switchButton] };
               link(progress ? await progress.deliver(summary, options) : await transport.sendCard(chatId, summary, options));
             }
             deliveredMessageId = await deliverBody(transport, chatId, text, options, link);
