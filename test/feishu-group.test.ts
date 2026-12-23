@@ -43,7 +43,7 @@ function harness(options: Partial<FeishuOptions> = {}, identity: unknown = { cod
         chat: { list: groupRequest },
         message: {
           list: groupRequest,
-          get: async () => { quoteReads++; return quoted; },
+          get: async (payload: unknown) => { quoteReads++; requests.push(payload); return quoted; },
           create: async () => ({ code: 0, data: { message_id: 'om_error' } }),
         },
         messageResource: { get: async () => {
@@ -435,4 +435,35 @@ test('context rejects private chats and revoked access before and after a read, 
   const pending = h.client.groupContext(question);
   allowed = false;
   await assert.rejects(pending, /无法获取群聊背景/);
+});
+
+test('sender fallback only accepts the current authorized group message and its exact human sender', async t => {
+  let allowed = true;
+  const h = harness({ allowGroup: () => allowed });
+  t.after(() => h.client.close());
+  await h.client.start();
+  const sender = { id: 'ou_actor', id_type: 'open_id', sender_type: 'user', sender_name: ' 张三 ' };
+  const item = { message_id: question.id, chat_id: question.chatId, sender };
+  const setItem = (value: unknown) => h.setQuote({ code: 0, data: { items: [value] } });
+  setItem(item);
+  assert.equal(await h.client.groupSenderName({ ...question, replyTo: 'om_quoted' }), '张三');
+  assert.deepEqual(h.requests.at(-1), { path: { message_id: question.id }, params: { user_id_type: 'open_id', with_sender_name: true } });
+  setItem({ ...item, sender: { ...sender, sender_name: ' ', sender_i18n_names: { zh_cn: '小张' } } });
+  assert.equal(await h.client.groupSenderName(question), '小张');
+  for (const wrong of [{ message_id: 'om_quoted' }, { chat_id: 'oc_other' }, { deleted: true },
+    { sender: { ...sender, id: 'ou_other' } }, { sender: { ...sender, sender_type: 'app' } }]) {
+    setItem({ ...item, ...wrong });
+    assert.equal(await h.client.groupSenderName(question), undefined);
+  }
+  setItem(item);
+  const count = h.requests.length;
+  await h.client.groupSenderName({ ...question, chatType: 'p2p' });
+  await h.client.groupSenderName({ ...question, localOnly: true });
+  await h.client.groupSenderName({ ...question, actorId: 'ou_blocked' });
+  assert.equal(h.requests.length, count);
+  const pending = h.client.groupSenderName(question);
+  allowed = false;
+  assert.equal(await pending, undefined);
+  assert.equal(await h.client.groupSenderName(question), undefined);
+  assert.equal(h.requests.length, count + 1);
 });

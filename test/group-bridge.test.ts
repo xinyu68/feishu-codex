@@ -39,7 +39,7 @@ function setup(t: test.TestContext) {
   const bridge = new Bridge(store, runtime, { projects: async () => [], threads: async cwd => Object.keys(store.state.threadBindings).map(id => ({ id, cwd, title: id, preview: '', updatedAt: '' })) });
   bridge.transport = {
     async start() {}, async close() {}, async startTyping() { return async () => {}; },
-    async sendText(chatId, text, opt) { const id = randomUUID(); sent.push({ chatId, id, replyTo:opt?.replyTo, card: { title: '', text } }); return id; },
+    async sendText(chatId, text, opt) { const id = randomUUID(); sent.push({ chatId, id, replyTo:opt?.replyTo, card: { title: '', text, ...(opt?.mention && { mention: opt.mention }) } }); return id; },
     async sendCard(chatId, card, opt) { const id = randomUUID(); sent.push({ chatId, card, id, replyTo:opt?.replyTo }); return id; },
     async sendImage() { return randomUUID(); }, async sendFile() { return randomUUID(); }, async updateCard() {},
   };
@@ -1118,4 +1118,64 @@ test('a group-only administrator can manage the group and stop a peer but cannot
     if (h.bridge.pendingRequests().length) await h.bridge.stop('oc_team', undefined, 'pm-user');
     await task;
   }
+});
+
+test('group sender lookup bypasses an empty directory cache, reuses names and mentions the current asker', async t => {
+  const h = setup(t);
+  const lookups: string[] = [];
+  h.store.updateActor('ou_asker', { refreshedAt: Date.now() });
+  h.bridge.transport!.userInfo = async () => ({ name: '张三' });
+  h.bridge.transport!.groupSenderName = async message => { lookups.push(message.id); return '李四'; };
+  await h.send('default', '原问题', { actorId: 'ou_author', id: 'om_original' });
+  await h.send('default', '', { actorId: 'ou_asker', id: 'om_ask', mentionOnly: true, replyTo: 'om_original', quotedText: '原问题' });
+  await h.send('default', '继续', { actorId: 'ou_asker', id: 'om_next' });
+  assert.deepEqual(lookups, ['om_ask']);
+  assert.match(h.runs[0]!.prompt, /^【飞书群聊 · 张三 · 普通成员】/);
+  assert.match(h.runs[1]!.prompt, /^【飞书群聊 · 李四 · 普通成员】/);
+  assert.match(h.runs[2]!.prompt, /^【飞书群聊 · 李四 · 普通成员】/);
+  assert.equal(h.store.actorName('ou_asker'), '李四');
+  assert.deepEqual(h.sent.map(row => [row.replyTo, row.card.mention?.openId]), [
+    ['om_original', 'ou_author'], ['om_ask', 'ou_asker'], ['om_next', 'ou_asker'],
+  ]);
+});
+
+test('failed lookups do not block replies or failure mentions, commands and private replies stay silent', async t => {
+  const h = setup(t);
+  const actorId = 'ou_asker';
+  const lookups: string[] = [];
+  h.bridge.transport!.userInfo = async () => { throw new Error('41050'); };
+  h.bridge.transport!.groupSenderName = async message => { lookups.push(message.id); throw new Error('message unavailable'); };
+  await h.send('default', '提问', { actorId, id: 'om_first' });
+  assert.match(h.runs[0]!.prompt, /^【飞书群聊 · 群成员 · 普通成员】/);
+  assert.equal(h.sent[0]!.card.mention?.openId, actorId);
+  await h.send('default', '/help', { actorId, id: 'om_help' });
+  h.store.authorize(actorId, true);
+  await h.send('default', '私聊', { actorId, chatType: 'p2p', chatId: 'oc_private', id: 'om_private' });
+  assert.equal(h.sent.length, 3);
+  assert.ok(h.sent.slice(1).every(row => !row.card.mention));
+  h.runWith(async () => { throw new Error('测试失败'); });
+  await h.send('default', '再试', { actorId, id: 'om_failure', inThread: true });
+  assert.deepEqual(lookups, ['om_first', 'om_failure']);
+  assert.equal(h.sent.length, 4);
+  assert.equal(h.sent[3]!.replyTo, 'om_failure');
+  assert.equal(h.sent[3]!.card.title, '本轮未完成');
+  assert.equal(h.sent[3]!.card.mention?.openId, actorId);
+});
+
+test('stopping a group task does not mention the asker', async t => {
+  const h = setup(t);
+  const started = deferred(), finish = deferred();
+  const actorId = 'ou_asker';
+  h.runWith(async input => {
+    input.onThread?.('thread');
+    started.resolve();
+    await finish.promise;
+    throw new Error('interrupted');
+  });
+  const task = h.send('default', '开始', { actorId, id: 'om_run', senderName: '张三' });
+  await started.promise;
+  try { await h.send('default', '/stop', { actorId, id: 'om_stop' }); }
+  finally { finish.resolve(); await task; }
+  assert.ok(h.sent.some(row => row.card.title === '已停止'));
+  assert.ok(h.sent.every(row => !row.card.mention));
 });

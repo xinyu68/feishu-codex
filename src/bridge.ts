@@ -435,10 +435,22 @@ export class Bridge {
       : '当前没有可用且已授权的飞书私聊。');
   }
   private async resolveMessageChannel(message: InboundMessage) {
-    // Give the already started lookup a short head start for first-time senders.
-    const pending = this.actorLookups.get(message.actorId);
-    if (pending && message.chatType === 'group' && !message.localOnly && !message.senderName && !this.store.config.actors?.[message.actorId]?.name) {
-      await Promise.race([pending.catch(() => false), new Promise(resolve => setTimeout(resolve, 600).unref())]);
+    const { actorId, chatId } = message;
+    const hasName = () => this.store.config.actors?.[actorId]?.name || this.store.config.actors?.[actorId]?.sender;
+    if (message.chatType === 'group' && !message.localOnly && !message.senderName && !hasName()) {
+      // Limit first-turn latency. A slow lookup can still populate the cache for later turns.
+      const wait = (lookup: Promise<unknown>, ms: number) =>
+        Promise.race([lookup.catch(() => {}), new Promise(resolve => setTimeout(resolve, ms).unref())]);
+      const pending = this.actorLookups.get(actorId);
+      if (pending) await wait(pending, 600);
+      const client = this.transport;
+      if (!hasName() && client?.groupSenderName && !this.closing && this.store.isAuthorized(chatId, actorId, 'group')) {
+        await wait(client.groupSenderName(message).then(name => {
+          if (name && client === this.transport && !this.closing && !hasName() && this.store.isAuthorized(chatId, actorId, 'group')) {
+            this.store.updateActor(actorId, { sender: name });
+          }
+        }), 1000);
+      }
     }
     return messageChannel(message, this.store.config);
   }
@@ -1120,6 +1132,8 @@ export class Bridge {
     const runtime = this.codex;
     const transport = message.localOnly || chatId === 'local-preview' ? undefined : this.transport;
     const groupTask = this.store.isGroup(chatId);
+    // Pin the mention to the same event as replyTo, even when the question quotes another user.
+    const mention = groupTask && /^ou_[\w-]{1,180}$/.test(message.actorId) ? { openId: message.actorId } : undefined;
     const canReply = () => !this.closing && this.store.isAuthorized(chatId, message.actorId)
       && (!groupTask || this.isCurrentTarget(conversation));
     let ownedThread: string | undefined;
@@ -1311,7 +1325,7 @@ export class Bridge {
                 buttons: [{ label: '查看完整回复', command: '/result ' + row.id }, switchButton] };
               link(progress ? await progress.deliver(summary, options) : await transport.sendCard(chatId, summary, options));
             }
-            deliveredMessageId = await deliverBody(transport, chatId, text, options, link);
+            deliveredMessageId = await deliverBody(transport, chatId, text, mention && !queue.cancelled ? { ...options, mention } : options, link);
           }
           for (const image of result.images ?? []) {
             if (!this.store.isAuthorized(chatId, message.actorId)) break;
@@ -1347,12 +1361,13 @@ export class Bridge {
       if (preserveSharedProgress) return;
       useProgress()?.freeze();
       if (transport && canReply()) {
-        const card: MessageCard = { title: queue.cancelled ? '已停止' : '本轮未完成', text, tone: queue.cancelled ? 'orange' : 'red' };
+        const card: MessageCard = { title: queue.cancelled ? '已停止' : '本轮未完成', text, tone: queue.cancelled ? 'orange' : 'red',
+          ...(mention && !queue.cancelled && { mention }) };
         const deliveryKey = `error:${chatId}:${conversation.threadId ?? ''}:${operation?.turnId ?? message.id}`;
         const delivered = await this.deliverTerminal(deliveryKey, async () => {
           if (progress) await progress.deliver(card);
-          else await transport.sendCard(chatId, card, { replyTo: this.store.isGroup(chatId) ? message.id : undefined,
-            canSend: canReply });
+          else await transport.sendCard(chatId, card, { replyTo: groupTask ? message.id : undefined,
+            replyInThread: message.inThread, canSend: canReply });
           if (!queue.cancelled) await transport.markFailed?.(message.id).catch(() => {});
         },
           deliveryError => this.store.log('warn', `终态消息送达未确认，未自动重发：${errorText(deliveryError)}`));

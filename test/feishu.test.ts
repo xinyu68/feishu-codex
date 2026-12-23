@@ -791,11 +791,10 @@ test('publication authorization is rechecked after asynchronous SDK token lookup
   } finally { Lark.defaultHttpInstance.defaults.adapter = originalAdapter; await client.close(); }
 });
 
-test('trusted card mentions render a separate native mention before the question', () => {
+test('trusted card mentions share the first line with the reply', () => {
   const card = renderCard({ title: '产品', text: '请分析登录校验要求。', mention: { openId: 'ou_developer-1_2' } }, 'oc_chat', 'secret') as any;
   assert.deepEqual(card.elements, [
-    { tag: 'markdown', content: '<at id=ou_developer-1_2></at>' },
-    { tag: 'markdown', content: '请分析登录校验要求。' },
+    { tag: 'markdown', content: '<at id=ou_developer-1_2></at> 请分析登录校验要求。' },
   ]);
 });
 
@@ -820,14 +819,31 @@ test('group replies use the original message endpoint, keep UUID on retry and pr
     if (calls.length===1) throw Object.assign(new Error('reset'),{code:'ECONNRESET'});
     return {code:0,data:{message_id:'om_out'}};
   }}});
-  await h.client.sendText('oc_team','hi',{replyTo:'om_in'});
-  await h.client.sendPost('oc_team','**detail**',{replyTo:'om_in',replyInThread:true});
+  const mention = { openId: 'ou_asker' };
+  await h.client.sendText('oc_team','hi',{replyTo:'om_in',mention});
+  await h.client.sendPost('oc_team','**detail**',{replyTo:'om_in',replyInThread:true,mention});
   assert.equal(calls.length,3);
   assert.deepEqual(calls[0],calls[1]);
   assert.deepEqual(calls[0].path,{message_id:'om_in'});
   assert.equal(calls[0].data.reply_in_thread,undefined);
   assert.equal(calls[2].data.reply_in_thread,true);
   assert.equal(calls[2].data.msg_type,'post');
+  assert.deepEqual(JSON.parse(calls[0].data.content), { text: '<at user_id="ou_asker"></at> hi' });
+  assert.deepEqual(JSON.parse(calls[2].data.content).zh_cn.content, [
+    [{ tag: 'md', text: '<at user_id="ou_asker"></at> **detail**' }],
+  ]);
+  await assert.rejects(h.client.sendText('oc_team', 'hi', { mention: { openId: 'all' } }), /open_id 无效/);
+  await assert.rejects(h.client.sendPost('oc_team', 'hi', { mention: { openId: 'all' } }), /open_id 无效/);
+});
+
+test('inline mentions preserve paragraph breaks and leading Markdown blocks', async () => {
+  const h = harness();
+  const mention = { openId: 'ou_asker' };
+  for (const text of ['你好，小明！\n第二行', '## 分析', '- 条目', '1. 步骤', '```js\n1\n```', '|a|b|\n|---|---|']) {
+    await h.client.sendPost('oc_team', text, { mention });
+    const separator = text.startsWith('你好') ? ' ' : '\n';
+    assert.equal(JSON.parse(h.created.at(-1).data.content).zh_cn.content[0][0].text, '<at user_id="ou_asker"></at>' + separator + text);
+  }
 });
 
 test('private answers omit the header and pair a plain session name with one signed switch button', () => {

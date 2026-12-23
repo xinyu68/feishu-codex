@@ -145,7 +145,7 @@ export interface CodexRuntime {
   close(): Promise<void>;
   usage?(): Promise<CodexUsage>;
 }
-export type FeishuSendOptions = { replyTo?: string; replyInThread?: boolean; signal?: AbortSignal; canSend?: () => boolean };
+export type FeishuSendOptions = { replyTo?: string; replyInThread?: boolean; mention?: MessageCard['mention']; signal?: AbortSignal; canSend?: () => boolean };
 export type GroupInfo = { chatId: string; name?: string; avatar?: string; dissolved?: boolean };
 export type GroupEvent = GroupInfo & {
   kind: 'added' | 'removed' | 'disbanded' | 'updated';
@@ -158,6 +158,7 @@ export interface FeishuTransport {
   close(): Promise<void>;
   checkPermissions?(): Promise<PermissionInput & { note?: string }>;
   userInfo?(actorId: string): Promise<{ name?: string; avatar?: string }>;
+  groupSenderName?(message: InboundMessage): Promise<string | undefined>;
   groupInfo?(chatId: string): Promise<{ name?: string; avatar?: string }>;
   listGroups?(): Promise<GroupInfo[]>;
   groupContext?(message: InboundMessage): Promise<string>;

@@ -332,14 +332,19 @@ export function parseCardEvent(raw: Lark.RawCardActionEvent, secret: string): In
   };
 }
 
-export function renderCard(card: MessageCard, chatId: string, secret: string): object {
-  const elements: object[] = [{ tag: 'markdown', content: renderMarkdown(card.text || ' ') }];
-  if (card.mention) {
-    if (typeof card.mention.openId !== 'string' || !/^ou_[a-zA-Z0-9_-]{1,180}$/.test(card.mention.openId)) {
-      throw new Error('卡片提及对象的 open_id 无效');
-    }
-    elements.unshift({ tag: 'markdown', content: `<at id=${card.mention.openId}></at>` });
+function withMention(text: string, mention: MessageCard['mention'], format: 'text' | 'md' | 'card') {
+  if (!mention) return text;
+  if (typeof mention.openId !== 'string' || !/^ou_[a-zA-Z0-9_-]{1,180}$/.test(mention.openId)) {
+    throw new Error('提及对象的 open_id 无效');
   }
+  const tag = format === 'card' ? `<at id=${mention.openId}></at>` : `<at user_id="${mention.openId}"></at>`;
+  // Block Markdown must still start on its own line.
+  const block = format !== 'text' && /^ *(?:#{1,6}\s|>|[-*+]\s|\d+[.)]\s|`{3}|~{3}|\||-{3}|\*{3}\s)/.test(text);
+  return tag + (block ? '\n' : ' ') + text;
+}
+
+export function renderCard(card: MessageCard, chatId: string, secret: string): object {
+  const elements: object[] = [{ tag: 'markdown', content: withMention(renderMarkdown(card.text || ' '), card.mention, 'card') }];
   const buttons = (card.buttons ?? []).filter(button => isAllowedCommand(button.command)).map(button => ({
     tag: 'button', text: { tag: 'plain_text', content: button.label }, type: button.primary ? 'primary' : 'default',
     value: { command: button.command, signature: actionSignature(secret, chatId, button.command) },
@@ -509,6 +514,21 @@ export class FeishuClient implements FeishuTransport {
     return { name: user?.name, avatar: user?.avatar?.avatar_72 };
   }
 
+  async groupSenderName(message: InboundMessage): Promise<string | undefined> {
+    const { id, actorId, chatId } = message;
+    const allowed = () => this.active && message.chatType === 'group' && !message.localOnly
+      && this.options.allowGroup?.(chatId) && this.options.allowAttachments?.(actorId, chatId, 'group');
+    if (!allowed() || !/^om_[\w-]+$/.test(id) || !/^ou_[\w-]+$/.test(actorId)) return;
+    const response = await this.businessRequest(this.api.im.v1.message.get({
+      path: { message_id: id }, params: { user_id_type: 'open_id', with_sender_name: true },
+    }));
+    this.checkResult(response, '读取群消息发送者');
+    if (!allowed()) return;
+    const sender = response.data?.items?.find(item => item.message_id === id && item.chat_id === chatId && !item.deleted)?.sender;
+    if (sender?.sender_type !== 'user' || sender.id !== actorId || (sender.id_type && sender.id_type !== 'open_id')) return;
+    return (sender.sender_name?.trim() || sender.sender_i18n_names?.zh_cn?.trim())?.slice(0, 100);
+  }
+
   async groupInfo(chatId: string) {
     const result = await this.businessRequest(this.api.im.v1.chat.get({ path: { chat_id: chatId } }));
     this.checkResult(result, '读取群名称');
@@ -542,13 +562,13 @@ export class FeishuClient implements FeishuTransport {
   }
 
   async sendPost(chatId: string, text: string, options?: FeishuSendOptions) {
-    const content = JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text }]] } });
+    const content = JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: withMention(text, options?.mention, 'md') }]] } });
     return (await this.createMessage(chatId, 'post', content, '发送富文本', options)).message_id;
   }
 
   async sendText(chatId: string, text: string, options?: FeishuSendOptions): Promise<string> {
     let messageId = '';
-    for (const part of splitText(text || '（无文本内容）', 100_000)) {
+    for (const part of splitText(withMention(text || '（无文本内容）', options?.mention, 'text'), 100_000)) {
       const result = await this.createMessage(chatId, 'text', JSON.stringify({ text: part }), '发送消息', options);
       messageId = result.message_id;
     }

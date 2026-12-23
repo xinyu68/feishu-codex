@@ -50,6 +50,7 @@ export function segments(text: string, limit = 22_000): string[] {
 export async function deliverBody(transport: FeishuTransport, chat: string, text: string, options: FeishuSendOptions,
   sent: (id: string) => void = () => {}) {
   const parts = segments(text);
+  const { mention, ...continuation } = options;
   let last = '';
   const remember = (id: string) => { if (!id) throw new Error('回复未确认'); last = id; sent(id); };
   const check = () => { options.signal?.throwIfAborted(); if (options.canSend && !options.canSend()) throw new Error('授权已撤销或任务已取消'); };
@@ -62,15 +63,16 @@ export async function deliverBody(transport: FeishuTransport, chat: string, text
       check();
       remember(await transport.sendText(chat, excerpt(text, 400) + '\n\n以上为摘要，全文见 Markdown 附件。', options));
       check();
-      remember(await transport.sendFile(chat, file, options));
+      remember(await transport.sendFile(chat, file, continuation));
     } finally { await fs.unlink(file).catch(() => {}); await fs.rmdir(dir).catch(() => {}); }
   } else {
     for (const [index, part] of parts.entries()) {
       check();
       const body = parts.length > 1 ? (index + 1) + '/' + parts.length + '\n' + part : part;
       const rich = /[\n`]|\*\*|\]\(/.test(body);
-      if (rich && transport.sendPost) remember(await transport.sendPost(chat, body, options));
-      else remember(await transport.sendText(chat, body, options));
+      const sendOptions = index === 0 ? options : continuation;
+      if (rich && transport.sendPost) remember(await transport.sendPost(chat, body, sendOptions));
+      else remember(await transport.sendText(chat, body, sendOptions));
     }
   }
   return last;

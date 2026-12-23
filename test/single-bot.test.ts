@@ -71,19 +71,24 @@ test('long multilingual content splits by wire bytes without loss and each part 
   const messages:string[]=[];
   const client={async sendPost(_chat:string,part:string,options:any){
     assert.equal(options.replyTo,'om_exact');
+    assert.equal(options.mention?.openId,messages.length===0?'ou_asker':undefined);
     messages.push(part); return 'id-'+messages.length;
   }} as FeishuTransport;
-  await deliverBody(client,'oc_team',body,{replyTo:'om_exact'});
+  await deliverBody(client,'oc_team',body,{replyTo:'om_exact',mention:{openId:'ou_asker'}});
   assert.equal(messages.map(s=>s.replace(/^\d+\/\d+\n/,'')).join(''),body);
 });
 
 test('oversized code is delivered as exact UTF-8 Markdown, removed locally and rechecked before upload',async()=>{
   const body='Intro\n\n```ts\n'+'const x = "中";\n'.repeat(2100)+'```';
   let uploaded='', file='', valid=true;
-  const client={async sendText(){return 'summary';}, async sendFile(_chat:string,f:string,opt:any){
+  const client={async sendText(_chat:string,_text:string,opt:any){
+    if(opt.replyTo)assert.equal(opt.mention?.openId,'ou_asker');
+    return 'summary';
+  }, async sendFile(_chat:string,f:string,opt:any){
+    assert.equal(opt.mention,undefined);
     assert.equal(opt.replyTo,'om_root'); file=f;uploaded=fs.readFileSync(f,'utf8');return 'file';
   }} as FeishuTransport;
-  await deliverBody(client,'oc_team',body,{replyTo:'om_root'});
+  await deliverBody(client,'oc_team',body,{replyTo:'om_root',mention:{openId:'ou_asker'}});
   assert.equal(uploaded,body);
   assert.equal(fs.existsSync(file),false);
   await assert.rejects(deliverBody(client,'oc_team',body,{canSend:()=>valid},()=>{valid=false;}),/撤销/);
