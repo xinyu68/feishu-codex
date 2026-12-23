@@ -170,12 +170,8 @@ export function parseMessageEvent(input: unknown, options: MessageParsingOptions
         if (options.botOpenId && (id === options.botOpenId || mention?.id?.open_id === options.botOpenId)) return '';
         return `@${mention?.name || stringField(node.user_name) || id}`;
       }
-      if (node.tag === 'img' && typeof node.image_key === 'string' && node.image_key.trim()) {
-        attachments.push({ type: 'image', key: node.image_key });
-      }
-      if (node.tag === 'file' && typeof node.file_key === 'string' && node.file_key.trim()) {
-        attachments.push({ type: 'file', key: node.file_key, name: stringField(node.file_name) || 'attachment' });
-      }
+      const attachment = messageAttachment(stringField(node.tag), node);
+      if (attachment) attachments.push(attachment);
       return '';
     }).join(''));
     if (isGroup && !hasContent && !attachments.length) return { message: { ...base, mentionOnly: true } };
@@ -200,6 +196,15 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 function stringField(value: unknown): string { return typeof value === 'string' ? value : ''; }
+
+function messageAttachment(type: string, node: Record<string, unknown>): Attachment | undefined {
+  if ((type === 'img' || type === 'image') && stringField(node.image_key).trim()) {
+    return { type: 'image', key: stringField(node.image_key) };
+  }
+  if (type === 'file' && stringField(node.file_key).trim()) {
+    return { type: 'file', key: stringField(node.file_key), name: stringField(node.file_name) || 'attachment' };
+  }
+}
 
 function normalizeGroupInfo(chatId: string, fields?: { name?: string; avatar?: string }): GroupInfo {
   const name = stringField(fields?.name).trim().slice(0, 100);
@@ -237,11 +242,33 @@ function groupCommandAfterMentions(text: string, mentions: Lark.RawMessageEvent[
   return removed > 0 && command && MULTI_MENTION_COMMANDS.has(command) ? `/${command}` : undefined;
 }
 
-export function quotedMessageText(type: string, rawContent: string): string | undefined {
+type MessageMention = { key: string; id: string; name: string };
+
+function senderLabel(sender?: { sender_type?: string; sender_name?: string; sender_i18n_names?: { zh_cn?: string } }): string {
+  return (sender?.sender_name?.trim() || sender?.sender_i18n_names?.zh_cn?.trim())?.slice(0, 80)
+    || (sender?.sender_type === 'app' ? '机器人' : '群成员');
+}
+
+export function quotedMessageText(type: string, rawContent: string, mentions?: MessageMention[], attachments?: Attachment[]): string | undefined {
   let content: Record<string, unknown> | undefined;
   try { content = record(JSON.parse(rawContent)); } catch { return; }
   if (!content) return;
-  if (type === 'text') return stringField(content.text).trim().slice(0, MAX_QUOTED_TEXT) || undefined;
+  const mention = (key: string, fallback?: string) => {
+    const name = mentions?.find(item => key && (item.key === key || item.id === key))?.name?.trim() || fallback?.trim();
+    return '@' + (name?.slice(0, 80) || '用户');
+  };
+  const display = (text: string) => (mentions ? text.replace(/@_user_\d+/g, key => mention(key)) : text)
+    .trim().slice(0, MAX_QUOTED_TEXT) || undefined;
+  if (type === 'text') return display(stringField(content.text));
+  // Only an explicit group quote supplies a collector. Never import resources from history or cards.
+  const collect = (tag: string, node: Record<string, unknown>) => {
+    if (!attachments) return;
+    const item = messageAttachment(tag, node);
+    if (!item) return;
+    attachments.push(item);
+    return item.type === 'image' ? '[图片]' : '[文件：' + safeFilename(item.name ?? 'attachment') + ']';
+  };
+  if (type === 'image' || type === 'file') return collect(type, content);
   if (type !== 'post' && type !== 'interactive') return;
   const parts: string[] = [];
   let budget = 400;
@@ -250,14 +277,24 @@ export function quotedMessageText(type: string, rawContent: string): string | un
     if (typeof value === 'string') { parts.push(value); return; }
     if (Array.isArray(value)) { for (const node of value) visit(node, depth + 1); return; }
     const node = record(value);
-    if (!node || ['action', 'button', 'img', 'image'].includes(stringField(node.tag))) return;
+    if (!node || node.tag === 'action' || node.tag === 'button') return;
+    const tag = stringField(node.tag);
+    if (tag === 'img' || tag === 'image' || tag === 'file') {
+      const label = type === 'post' && collect(tag, node);
+      if (label) parts.push(label);
+      return;
+    }
+    if (tag === 'at' && mentions) {
+      parts.push(mention(stringField(node.user_id), stringField(node.user_name)));
+      return;
+    }
     // Read display text only, never card action values or unrelated metadata.
     for (const key of ['title', 'header', 'body', 'elements', 'fields', 'text', 'content']) {
       if (node[key] !== undefined) visit(node[key], depth + 1);
     }
   };
   visit(type === 'post' ? normalizePost(content) : content);
-  return parts.join('\n').trim().slice(0, MAX_QUOTED_TEXT) || undefined;
+  return display(parts.join('\n'));
 }
 
 export function safeFilename(name: string): string {
@@ -683,27 +720,46 @@ export class FeishuClient implements FeishuTransport {
 
   private async receive(normalized: NormalizedMessage): Promise<void> {
     const { message, attachment } = normalized;
-    const authorized = (message.chatType !== 'group' || this.options.allowGroup?.(message.chatId) === true)
-      && (this.options.allowAttachments?.(message.actorId, message.chatId, message.chatType) ?? (message.chatType !== 'group'));
+    const group = message.chatType === 'group';
+    const authorized = () => this.active && (!group || this.options.allowGroup?.(message.chatId) === true)
+      && (this.options.allowAttachments?.(message.actorId, message.chatId, message.chatType) ?? !group);
+    if (!authorized()) {
+      if (this.active) await this.options.onMessage(message);
+      return;
+    }
     const attachments = [...(attachment ? [attachment] : []), ...(normalized.attachments ?? [])];
-    if (attachments.length && authorized) {
+    const quoted: Attachment[] = [];
+    if (group && message.replyTo && !/^\/[a-z]+(?:\s|$)/i.test(message.text.trim())) {
+      message.quotedText = await this.readQuotedMessage(message.replyTo, message, quoted);
+      if (!message.quotedText) {
+        message.quoteUnavailable = true;
+        message.quoteError ??= '暂时无法读取引用消息，请补充原文或重新发送附件。';
+      } else if (quoted.length && attachments.length + quoted.length > MAX_POST_ATTACHMENTS) {
+        message.quoteError = `本条消息与引用中的附件合计超过 ${MAX_POST_ATTACHMENTS} 个，请分开发送。`;
+      }
+    }
+    for (const [index, item] of [...attachments, ...quoted].entries()) {
+      if (message.quoteError || !authorized()) break;
+      const fromQuote = index >= attachments.length;
       try {
-        for (const item of attachments) {
-          const file = await this.download(message.id, item, message.chatType === 'group');
-          if (item.type === 'image') (message.images ??= []).push(file);
-          else (message.files ??= []).push(file);
-        }
+        const file = await this.download(fromQuote ? message.replyTo! : message.id, item, group, message.id);
+        if (item.type === 'image') (message.images ??= []).push(file);
+        else (message.files ??= []).push(file);
       } catch (error) {
         this.options.log('warn', `附件下载失败：${this.errorText(error)}`);
-        await this.sendText(message.chatId, `附件未能接收：${this.errorText(error)}。请重新发送，单个附件上限为 20 MB。`, { replyTo: message.chatType === 'group' ? message.id : undefined });
+        if (!authorized()) return;
+        if (fromQuote) {
+          message.quoteError = '引用的附件下载失败，请直接重新发送，单个附件上限为 20 MB。';
+          break;
+        }
+        await this.sendText(message.chatId, `附件未能接收：${this.errorText(error)}。请重新发送，单个附件上限为 20 MB。`, { replyTo: group ? message.id : undefined });
         return;
       }
     }
-    if (authorized && message.replyTo && this.active) {
-      message.quotedText = await this.readQuotedMessage(message.replyTo, message.chatId, message);
-      if (!message.quotedText && message.chatType === 'group') message.quoteUnavailable = true;
+    if (!group && message.replyTo && authorized()) {
+      message.quotedText = await this.readQuotedMessage(message.replyTo, message);
     }
-    if (this.active) await this.options.onMessage(message);
+    if (authorized()) await this.options.onMessage(message);
   }
 
   private async resolveBotIdentity(): Promise<void> {
@@ -736,15 +792,28 @@ export class FeishuClient implements FeishuTransport {
     if (normalized) await this.receive(normalized);
   }
 
-  private async readQuotedMessage(messageId: string, chatId: string, message: InboundMessage): Promise<string | undefined> {
+  private async readQuotedMessage(messageId: string, message: InboundMessage, attachments?: Attachment[]): Promise<string | undefined> {
+    const group = message.chatType === 'group';
     try {
-      const response = await this.businessRequest(this.api.im.v1.message.get({ path: { message_id: messageId } }));
+      const response = await this.businessRequest(this.api.im.v1.message.get({
+        path: { message_id: messageId }, ...(group && { params: { user_id_type: 'open_id' as const, with_sender_name: true } }),
+      }));
       this.checkResult(response, '读取引用消息');
       // Fail closed: knowing an ID is not permission to import another conversation.
-      const item = response.data?.items?.find(item => item.message_id === messageId && item.chat_id === chatId);
-      if (!item?.body?.content || !item.msg_type || item.deleted) return;
+      const item = response.data?.items?.find(item => item.message_id === messageId && item.chat_id === message.chatId);
+      if (!item) return;
+      if (item.deleted) {
+        if (group) message.quoteError = '引用的消息已撤回，请重新发送需要处理的内容。';
+        return;
+      }
+      if (group && item.msg_type && !['text', 'post', 'interactive', 'image', 'file'].includes(item.msg_type)) {
+        message.quoteError = '暂不支持引用这种消息，请改发文字、图片或文件。';
+        return;
+      }
+      if (!item.body?.content || !item.msg_type) return;
       message.quotedBot = item.sender?.sender_type === 'app' && (!item.sender.id || item.sender.id === this.options.appId || item.sender.id === this.botOpenId);
-      return quotedMessageText(item.msg_type, item.body.content);
+      if (group) message.quotedSender = senderLabel(item.sender);
+      return quotedMessageText(item.msg_type, item.body.content, group ? item.mentions ?? [] : undefined, attachments);
     } catch (error) {
       this.options.log('warn', `引用消息暂时不可读取：${this.errorText(error)}`);
       return;
@@ -776,34 +845,34 @@ export class FeishuClient implements FeishuTransport {
     const seen = new Set([message.id, replyTo]);
     const candidates = recent.flatMap(item => {
       if (seen.has(item.message_id) || !item.body?.content || (item.msg_type !== 'text' && item.msg_type !== 'post')) return [];
-      const text = quotedMessageText(item.msg_type, item.body.content);
+      const text = quotedMessageText(item.msg_type, item.body.content, item.mentions ?? []);
       if (!text) return [];
       seen.add(item.message_id);
       const related = !!replyTo && (item.parent_id === replyTo || item.root_id === replyTo
         || !!root && (item.root_id === root || item.message_id === root || item.parent_id === root));
-      const sender = item.sender?.sender_name?.trim().slice(0, 80) || (item.sender?.sender_type === 'app' ? '机器人' : '群成员');
+      const sender = senderLabel(item.sender);
       return [{ related, time: Number(item.create_time), sender, text }];
     });
-    const related = candidates.filter(row => row.related);
-    const selected = (related.length ? related : candidates).sort((a, b) => b.time - a.time).slice(0, 20);
-    const lines: string[] = [];
+    // Reserve space for the reply chain, then fill from the surrounding discussion.
+    const selected = candidates.sort((a, b) => Number(b.related) - Number(a.related) || b.time - a.time).slice(0, 20);
+    const lines: { time: number; line: string }[] = [];
     let remaining = 5000 - 2; // Account for array brackets and JSON escaping.
-    for (const { time, sender, text } of selected) {
-      const entry = { time: new Date(time).toISOString(), sender, text };
+    for (const { time, sender, text, related } of selected) {
+      const entry = { time: new Date(time).toISOString(), sender, text, ...(related && { related }) };
       let line = JSON.stringify(entry);
       while (line.length > remaining && entry.text) {
         entry.text = entry.text.slice(0, Math.min(remaining, Math.floor(entry.text.length * 0.9)));
         line = JSON.stringify(entry);
       }
       if (!entry.text) break;
-      lines.unshift(line);
+      lines.push({ time, line });
       remaining -= line.length + 1;
       if (remaining < 1) break;
     }
-    return lines.length ? '[' + lines.join(',') + ']' : '';
+    return lines.length ? '[' + lines.sort((a, b) => a.time - b.time).map(row => row.line).join(',') + ']' : '';
   }
 
-  private async download(messageId: string, attachment: Attachment, group: boolean): Promise<string> {
+  private async download(messageId: string, attachment: Attachment, group: boolean, requestId: string): Promise<string> {
     const resource = await this.businessRequest(this.api.im.v1.messageResource.get({
       params: { type: attachment.type }, path: { message_id: messageId, file_key: attachment.key },
     }));
@@ -816,7 +885,7 @@ export class FeishuClient implements FeishuTransport {
     const extension = ({ 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' } as Record<string, string>)[mediaType!] ?? '.png';
     const name = attachment.type === 'image' ? `image${extension}` : safeFilename(attachment.name ?? 'attachment');
     const prefix = createHash('sha256').update(`${messageId}\n${attachment.key}`).digest('hex').slice(0, 20);
-    const directory = path.resolve(this.options.attachmentDir, group ? createHash('sha256').update(messageId).digest('hex').slice(0, 20) : '.');
+    const directory = path.resolve(this.options.attachmentDir, group ? createHash('sha256').update(requestId).digest('hex').slice(0, 20) : '.');
     await mkdir(directory, { recursive: true });
     const target = path.join(directory, `${prefix}-${name}`);
     const temporary = path.join(directory, `${prefix}-${randomUUID()}.part`);

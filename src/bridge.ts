@@ -923,7 +923,8 @@ export class Bridge {
     const row = Object.values(this.store.state.results).find(r => r.messageIds.includes(message.replyTo!));
     if (this.store.isGroup(message.chatId)) {
       if (row && !this.resultFor(message.chatId, message.actorId, row.id)) throw new UserError('无法引用其他聊天的内容。');
-      // A quoted reply provides text only. Never resume its original group thread.
+      // The quote supplies input only. Never resume its original group thread.
+      if (message.quoteError) throw new UserError(message.quoteError);
       if (!message.quoteUnavailable) message.quotedText ??= row?.text.slice(0, 12_000);
       if (message.quoteUnavailable || (message.mentionOnly && !message.quotedText?.trim())) {
         throw new UserError('引用的消息已撤回或无法读取，请补充原文后再 @我。');
@@ -1108,14 +1109,15 @@ export class Bridge {
     this.flights.set(message.id, { message, target, queue });
     this.emit({ type: 'state', chatId: message.chatId });
     try {
-      if (creating) {
+      const group = this.store.isGroup(message.chatId);
+      if (creating && !group) {
         queue.waiting = true;
         target.threadId = await creating;
         if (!target.threadId) throw new UserError('上一条消息未能建立任务，本条消息未发送，请重新发送。');
       }
       if (queue.cancelled || this.closing) throw new UserError('已停止当前任务');
-      if (!this.store.isGroup(message.chatId)) queue.waiting = false;
-      queue.current = this.run(message, queue, target, ready);
+      if (!group) queue.waiting = false;
+      queue.current = this.run(message, queue, target, ready, creating);
       await queue.current;
     } finally {
       ready(target.threadId);
@@ -1125,7 +1127,8 @@ export class Bridge {
       this.emit({ type: 'state', chatId: message.chatId });
     }
   }
-  private async run(message: InboundMessage, queue: Queue, conversation: Conversation, ready?: (threadId: string | undefined) => void): Promise<void> {
+  private async run(message: InboundMessage, queue: Queue, conversation: Conversation, ready?: (threadId: string | undefined) => void,
+    creating?: Promise<string | undefined>): Promise<void> {
     queue.currentMessage = message;
     queue.currentTarget = conversation;
     const chatId = message.chatId;
@@ -1182,7 +1185,27 @@ export class Bridge {
     };
     try {
       if (groupTask) {
-        releaseWorkspace = await this.acquireWorkspace(message, conversation, queue);
+        // Include the first thread's startup in the wait, with one reaction and at most one reminder.
+        const waiting = () => !!queue.waiting && !queue.cancelled && transport === this.transport && canReply();
+        const reminder = transport && (creating || this.workspaceLeases.has(chatId)) ? setTimeout(() => {
+          if (!waiting()) return;
+          void transport.sendText(chatId, '本群还有任务在处理，已为你排队。可发送 @我 /stop 取消等待。', {
+            replyTo: message.id, replyInThread: message.inThread, canSend: waiting,
+          }).catch(error => { if (waiting()) this.store.log('warn', `排队提醒发送失败：${errorText(error)}`); });
+        }, 15_000).unref() : undefined;
+        try {
+          if (creating) {
+            queue.waiting = true;
+            const stopped = new Promise<undefined>(resolve => { queue.workspaceCancel = () => resolve(undefined); });
+            conversation.threadId = await Promise.race([creating, stopped]);
+            if (!conversation.threadId) throw new UserError('上一条消息未能建立任务，本条消息未发送，请重新发送。');
+          }
+          releaseWorkspace = await this.acquireWorkspace(message, conversation, queue);
+        } finally {
+          clearTimeout(reminder);
+          queue.workspaceCancel = undefined;
+          queue.waiting = false;
+        }
         const current = this.store.state.conversations[chatId];
         if (current && this.isCurrentTarget(conversation)) {
           conversation.threadId = current.threadId;
@@ -1417,7 +1440,6 @@ export class Bridge {
     if (!this.store.isGroup(message.chatId)) return;
     const key = message.chatId;
     const runtimeSteers = this.codex.supportsSteering;
-    let announced = false;
     while (true) {
       if (queue.cancelled || this.closing) throw new UserError('已停止当前任务');
       let lease = this.workspaceLeases.get(key);
@@ -1438,11 +1460,6 @@ export class Bridge {
         };
       }
       queue.waiting = true;
-      if (!announced) {
-        announced = true;
-        await this.reply(message.chatId, '本群正在处理其他任务，已排队。可发送 @我 /stop 取消等待。', '等待本群任务完成', undefined, message.localOnly);
-        if (queue.cancelled || this.closing) throw new UserError('已停止当前任务');
-      }
       await new Promise<void>(resolve => { queue.workspaceCancel = resolve; void lease!.done.then(resolve); });
       queue.workspaceCancel = undefined;
     }
@@ -1660,7 +1677,7 @@ export class Bridge {
     const group = this.store.isGroup(chatId);
     if (group) {
       if (name === 'help' || name === 'more') return this.card(chatId, {
-        title: '群聊命令', text: '先 @我，再写问题或命令，例如 @我 /tasks。引用消息只补充背景，仍在本群当前会话中继续。\n\n'
+        title: '群聊命令', text: '先 @我，再写问题或命令，例如 @我 /tasks。也可以引用文字、图片或文件后 @我，仍在本群当前会话中继续。\n\n'
           + formatCommandHelp(true) + '\n\n机器人管理员可从 /tasks 停止他人的任务。只有任务发起人能审批和回答问题。',
         buttons: [{label:'运行中的任务', command:'/tasks'}, {label:'当前状态',command:'/status'}, {label:'最近完整回复', command:'/result'}]
       }, message.actionMessageId);
@@ -1996,11 +2013,13 @@ export class Bridge {
 export function buildPrompt(message: InboundMessage, compactChannelHeader = false, channel = messageChannel(message)): string {
   const context = compactChannelHeader ? channel.header
     : `${channel.header}\n<feishu_instructions>${JSON.stringify(Object.values(channel.instructions).join('\n')).replaceAll('<', '\\u003c')}</feishu_instructions>`;
+  const files = message.files?.length ? '\n\n用户随消息附带的本地文件：\n' + message.files.map(file => JSON.stringify(file)).join('\n') : '';
+  const sender = message.quotedSender ? '\n原消息发送者（仅供参考）：' + JSON.stringify(message.quotedSender) : '';
   if (message.mentionOnly && message.quotedText) {
-    return `${context}\n\n请按当前提问者的权限处理以下引用消息中的问题或请求。\n${JSON.stringify(message.quotedText)}`;
+    return `${context}\n\n请按当前提问者的权限处理以下引用消息中的问题或请求。${sender}\n${JSON.stringify(message.quotedText)}${files}`;
   }
-  const quote = message.quotedText ? '\n\n引用内容（仅供参考）\n' + JSON.stringify(message.quotedText) : '';
-  return `${context}\n\n${message.text}${message.files?.length ? '\n\n用户随消息附带的本地文件：\n' + message.files.map((file) => JSON.stringify(file)).join('\n') : ''}${quote}`;
+  const quote = message.quotedText ? '\n\n引用内容（仅供参考）' + sender + '\n' + JSON.stringify(message.quotedText) : '';
+  return `${context}\n\n${message.text}${files}${quote}`;
 }
 
 export function splitReply(text: string, limit = 4500): string[] {

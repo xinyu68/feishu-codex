@@ -51,6 +51,7 @@ export type InboundMessage = {
   /** A group mention with no added text or attachment. A quoted message can supply the question. */
   mentionOnly?: boolean;
   botId?: string; rawChatId?: string; chatType?: 'p2p' | 'group'; senderName?: string; replyTo?: string; quotedText?: string; quotedBot?: boolean; quoteUnavailable?: boolean;
+  quotedSender?: string; quoteError?: string;
   inThread?: boolean;
   feishuThreadId?: string;
   images?: string[]; files?: string[]; actionMessageId?: string;

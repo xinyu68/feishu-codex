@@ -46,8 +46,10 @@ function harness(options: Partial<FeishuOptions> = {}, identity: unknown = { cod
           get: async (payload: unknown) => { quoteReads++; requests.push(payload); return quoted; },
           create: async () => ({ code: 0, data: { message_id: 'om_error' } }),
         },
-        messageResource: { get: async () => {
+        messageResource: { get: async (payload: { path: { file_key: string } }) => {
           downloads++;
+          requests.push(payload);
+          if (payload.path.file_key === 'broken') throw new Error('private download details');
           return { headers: { 'content-type': 'image/png' }, getReadableStream: () => Readable.from([Buffer.from('picture')]) };
         } },
       } },
@@ -399,7 +401,15 @@ test('a matching reply chain takes priority over unrelated messages in the chat'
     previous('om_root', 5000), { ...previous('om_related', 2000), root_id: 'om_root' },
   ] } });
   const result = JSON.parse(await h.client.groupContext({ ...question, replyTo: 'om_quote' }));
-  assert.deepEqual(result.map((r: { text: string }) => r.text), ['om_root', 'om_related']);
+  assert.deepEqual(result.map((r: { text: string }) => r.text), ['om_root', 'om_related', 'om_other']);
+  assert.deepEqual(result.map((r: { related?: boolean }) => !!r.related), [true, true, false]);
+  h.responses.push({ code: 0, data: { items: [
+    previous('om_new', 10, '长'.repeat(6000)), { ...previous('om_reply', 5000), parent_id: 'om_quote' },
+  ] } });
+  const limited = await h.client.groupContext({ ...question, replyTo: 'om_quote' });
+  assert.ok(limited.length <= 5000);
+  assert.equal(JSON.parse(limited)[0].text, 'om_reply');
+  assert.ok(JSON.parse(limited)[1].text.startsWith('长'));
 });
 
 test('context bounds include serialization overhead, favor the latest text and never reuse earlier results', async t => {
@@ -466,4 +476,117 @@ test('sender fallback only accepts the current authorized group message and its 
   assert.equal(await pending, undefined);
   assert.equal(await h.client.groupSenderName(question), undefined);
   assert.equal(h.requests.length, count + 1);
+});
+
+test('group quotes load images and files from the parent, keeping the new question and sender separate', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'feishu-quote-'));
+  const h = harness({ attachmentDir: dir });
+  t.after(async () => { await h.client.close(); await rm(dir, { recursive: true, force: true }); });
+  await h.client.start();
+  const ask = async (type: string, body: object, text: string, direct?: object) => {
+    const id = 'om_' + type;
+    h.setQuote({ code: 0, data: { items: [{ message_id: id, chat_id: 'oc_group', msg_type: type,
+      sender: { sender_type: 'user', sender_name: '小明' }, body: { content: JSON.stringify(body) },
+      mentions: [{ key: '@_user_1', id: 'ou_peer', name: '同事' }] }] } });
+    const event = groupEvent(text);
+    const count = h.messages.length;
+    await h.event({ ...event, message: { ...event.message, parent_id: id, message_id: 'om_ask_' + type,
+      ...(direct && { message_type: 'post', content: JSON.stringify(direct) }) } });
+    for (let i = 0; i < 100 && h.messages.length === count; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    const message = h.messages[count]!;
+    assert.equal(message.quotedSender, '小明');
+    assert.equal(message.senderName, '张三');
+    assert.equal(message.quoteUnavailable, undefined);
+    return message;
+  };
+  const image = await ask('image', { image_key: 'img_quote' }, '@_user_1 你能整吗');
+  assert.equal(image.text, '你能整吗');
+  assert.equal(image.images?.length, 1);
+  assert.deepEqual(h.requests.at(-2), { path: { message_id: 'om_image' }, params: { user_id_type: 'open_id', with_sender_name: true } });
+  assert.deepEqual(h.requests.at(-1), { path: { message_id: 'om_image', file_key: 'img_quote' }, params: { type: 'image' } });
+  const file = await ask('file', { file_key: 'f_quote', file_name: '../data.csv' }, '@_user_1');
+  assert.equal(file.mentionOnly, true);
+  assert.equal(file.quotedText, '[文件：data.csv]');
+  assert.match(file.files![0]!, /-data\.csv$/);
+  assert.deepEqual(h.requests.at(-1), { path: { message_id: 'om_file', file_key: 'f_quote' }, params: { type: 'file' } });
+  const mixed = await ask('post', { zh_cn: { content: [[{ tag: 'at', user_id: 'ou_peer' }, { tag: 'text', text: '看下' },
+    { tag: 'img', image_key: 'img_parent' }, { tag: 'file', file_key: 'file_parent', file_name: 'a.txt' }]] } }, '',
+    { content: [[{ tag: 'at', user_id: 'ou_bot' }, { tag: 'img', image_key: 'img_now' }]] });
+  assert.match(mixed.quotedText!, /@同事[\s\S]*看下/);
+  assert.equal(mixed.images?.length, 2);
+  assert.equal(mixed.files?.length, 1);
+  assert.equal(path.dirname(mixed.images![0]!), path.dirname(mixed.files![0]!));
+  assert.deepEqual(h.requests.slice(-3).map(r => (r as { path: { message_id: string } }).path.message_id),
+    ['om_ask_post', 'om_post', 'om_post']);
+});
+
+test('quote failures are specific and never download a different chat, deleted item, card, excess resources or command parent', async t => {
+  const h = harness(); t.after(() => h.client.close());
+  await h.client.start();
+  const ask = async (fields: object, text = '@_user_1 帮我看一下') => {
+    h.setQuote({ code: 0, data: { items: [{ message_id: 'om_parent', chat_id: 'oc_group', msg_type: 'image',
+      body: { content: JSON.stringify({ image_key: 'broken' }) }, ...fields }] } });
+    const event = groupEvent(text);
+    await h.event({ ...event, message: { ...event.message, parent_id: 'om_parent' } });
+    return h.messages.at(-1)!;
+  };
+  assert.match((await ask({ deleted: true })).quoteError!, /已撤回/);
+  assert.match((await ask({ chat_id: 'oc_other' })).quoteError!, /暂时无法读取/);
+  assert.match((await ask({ msg_type: 'audio' })).quoteError!, /暂不支持/);
+  const post = { content: JSON.stringify({ content: [[{ tag: 'text', text: '正文' },
+    ...Array.from({ length: 9 }, (_, i) => ({ tag: 'img', image_key: 'img_' + i }))]] }) };
+  assert.match((await ask({ msg_type: 'post', body: post })).quoteError!, /超过 8 个/);
+  assert.equal((await ask({ msg_type: 'interactive', body: post })).quotedText, '正文');
+  const count = h.quoteReads;
+  await ask({}, '@_user_1 /stop');
+  assert.equal(h.quoteReads, count);
+  assert.equal(h.downloads, 0);
+  const failed = await ask({});
+  assert.match(failed.quoteError!, /附件下载失败/);
+  assert.doesNotMatch(failed.quoteError!, /private|已撤回/);
+  assert.equal(h.downloads, 1);
+});
+
+test('group references restore names without exposing account IDs or fetching context attachments', async t => {
+  const h = harness(); t.after(() => h.client.close());
+  await h.client.start();
+  const mentions = [{ key: '@_user_1', id: 'ou_a', name: '小明' }, { key: '@_user_10', id: 'ou_b', name: '小王' }];
+  const item = { ...previous('om_ref', 500, '@_user_10 和 @_user_1、@_user_2'), mentions,
+    sender: { sender_i18n_names: { zh_cn: '小李' } } };
+  h.setQuote({ code: 0, data: { items: [item] } });
+  const event = groupEvent();
+  await h.event({ ...event, message: { ...event.message, parent_id: 'om_ref' } });
+  assert.equal(h.messages[0]?.quotedSender, '小李');
+  assert.equal(h.messages[0]?.quotedText, '@小王 和 @小明、@用户');
+  h.responses.push({ code: 0, data: { items: [item, { ...previous('om_post', 100), msg_type: 'post', mentions,
+    body: { content: JSON.stringify({ content: [[{ tag: 'at', user_id: '@_user_1' }, { tag: 'at', user_id: 'ou_c' },
+      { tag: 'img', image_key: 'img_private' }]] }) } }] } });
+  const history = await h.client.groupContext(question);
+  assert.equal(JSON.parse(history)[0].text, h.messages[0]?.quotedText);
+  assert.match(JSON.parse(history)[1].text, /@小明[\s\S]*@用户/);
+  assert.doesNotMatch(history, /ou_|img_private|@_user_/);
+  assert.equal(h.downloads, 0);
+});
+
+test('a private quote stays text-only and access revoked during a group quote prevents downloading or forwarding', async t => {
+  let allowed = true;
+  const h = harness({ allowGroup: () => allowed }); t.after(() => h.client.close());
+  await h.client.start();
+  const event = groupEvent();
+  const item = { message_id: 'om_parent', msg_type: 'image', body: { content: JSON.stringify({ image_key: 'img_secret' }) } };
+  h.setQuote({ code: 0, data: { items: [{ ...item, chat_id: 'oc_private' }] } });
+  await h.event({ ...event, message: { ...event.message, chat_type: 'p2p', chat_id: 'oc_private', parent_id: item.message_id } });
+  assert.deepEqual(h.requests.at(-1), { path: { message_id: item.message_id } });
+  assert.equal(h.messages.length, 1);
+  assert.equal(h.messages[0]?.images, undefined);
+  assert.equal(h.messages[0]?.quoteError, undefined);
+  let release!: (reply: unknown) => void;
+  h.setQuote(new Promise(resolve => { release = resolve; }));
+  await h.event({ ...event, message: { ...event.message, parent_id: item.message_id } });
+  assert.equal(h.quoteReads, 2);
+  allowed = false;
+  release({ code: 0, data: { items: [{ ...item, chat_id: 'oc_group' }] } });
+  await tick();
+  assert.equal(h.downloads, 0);
+  assert.equal(h.messages.length, 1);
 });
