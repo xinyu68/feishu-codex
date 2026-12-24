@@ -791,7 +791,8 @@ test('group identity and edited rules follow the current sender on the same thre
   assert.equal(admin.prompt, '【飞书群聊 · 陈小明 · 管理员】\n\n请排查');
   const initial = admin.channelInstructions!;
   assert.match(initial.identity!, /当前发送者身份为管理员/);
-  assert.match(initial.group!, /普通成员仅可进行只读查询/);
+  assert.match(initial.group!, /普通成员仅可针对明确业务问题进行只读查询/);
+  assert.match(initial.group!, /询问可行性或实现方式时，默认按方案讨论处理/);
   assert.equal(initial.private, undefined);
   assert.doesNotMatch(Object.values(initial).join('\n'), /PRIVATE_ONLY|陈小明|本地私人备注/);
   assert.equal(admin.roleInstructions, undefined);
@@ -864,7 +865,7 @@ test('an existing custom group persona gains editable member defaults only once'
   fs.writeFileSync(path.join(h.dir, 'config.json'), JSON.stringify(old));
   const restored = new Store(h.dir);
   const rules = restored.publicConfig().roleInstructions;
-  assert.match(rules, /澄清需求[\s\S]*普通成员仅可进行只读查询/);
+  assert.equal(rules, old.roleInstructions + '\n' + restored.publicConfig().instructionDefaults.roleInstructions);
   restored.saveConfig({ progress: true });
   assert.equal(new Store(h.dir).publicConfig().roleInstructions, rules);
   restored.saveConfig({ roleInstructions: '自定义群聊规则' });

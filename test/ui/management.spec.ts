@@ -68,7 +68,8 @@ test('one connection, group administrator, named group grants and notifications 
   await expect(page.getByText('群聊默认工作目录')).toBeVisible();
   await page.getByText('对话指令', {exact:true}).click();
   const groupRules = page.getByRole('textbox', {name:'群聊指令'});
-  await expect(groupRules).toHaveValue(/普通成员仅可进行只读查询/);
+  const defaultGroupRules = state.config.instructionDefaults.roleInstructions;
+  await expect(groupRules).toHaveValue(defaultGroupRules);
   await groupRules.fill('群成员只查询日志');
   await groupRules.blur();
   await expect.poll(async()=> (await (await page.request.get(base+'/api/state')).json()).config.roleInstructions).toBe('群成员只查询日志');
@@ -77,7 +78,7 @@ test('one connection, group administrator, named group grants and notifications 
   await page.getByText('对话指令', {exact:true}).click();
   await expect(groupRules).toHaveValue('群成员只查询日志');
   await page.getByRole('button',{name:'群聊指令恢复默认'}).click();
-  await expect.poll(async()=> (await (await page.request.get(base+'/api/state')).json()).config.roleInstructions).toMatch(/普通成员仅可进行只读查询/);
+  await expect.poll(async()=> (await (await page.request.get(base+'/api/state')).json()).config.roleInstructions).toBe(defaultGroupRules);
   const minutes=page.getByLabel('最短时长');
   await minutes.fill('1500');
   await minutes.press('Enter');
