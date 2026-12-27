@@ -838,3 +838,37 @@ test('desktop compatibility errors link to settings and a new check replaces the
   await expect(page.getByText('5 项通过')).toBeVisible();
   await expect(page.getByText('无法验证隐藏指令，请重试。')).toHaveCount(0);
 });
+
+for (const bootstrap of [false, true]) test(`${bootstrap ? 'bootstrap' : 'management'} waits through slow Codex startup and recovers after timeout`, async ({ page }) => {
+  const starting: DesktopStatus = { ...ready, state: 'starting', canWrite: false, reason: '正在启动 Codex…',
+    desktop: { mode: 'starting' }, runtime: { state: 'starting' } };
+  await fixture(page, starting);
+  if (bootstrap) await page.goto(new URL('../../desktop/bootstrap.html', import.meta.url).href);
+  const update = (status: DesktopStatus) => page.evaluate(value =>
+    (window as unknown as { updateNative(status: DesktopStatus): void }).updateNative(value), status);
+  const message = page.locator(bootstrap ? '#description' : '.desktop-guidance');
+  const retry = page.getByRole('button', { name: '重试连接', exact: true });
+  await expect(message).toHaveText(starting.reason!);
+  await expect(retry).toBeHidden();
+  if (!bootstrap) {
+    await expect(page.locator('.capability-status')).toContainText('Codex 启动中');
+    await expect(page.getByRole('button', { name: '打开 Codex', exact: true })).toBeDisabled();
+    await page.getByRole('button', { name: '应用设置', exact: true }).click();
+    await expect(page.getByText('Codex 未连接', { exact: true })).toHaveCount(0);
+  }
+  const slow = 'Codex 启动时间较长，正在等待连接…';
+  await update({ ...starting, reason: slow, launch: { state: 'opening', message: '正在打开 Codex' } });
+  await expect(message).toHaveText(slow);
+  await expect(retry).toBeHidden();
+  await expect(page.getByRole('button', { name: '连接飞书', exact: true })).toBeHidden();
+  const timeout = 'Codex 连接等待超时，仍在自动检测。';
+  await update({ ...starting, state: 'paused', desktop: { mode: 'unknown' }, runtime: { state: 'stopped' }, reason: timeout });
+  await expect(message).toContainText(timeout);
+  await expect(retry).toBeVisible();
+  await expect(retry).toBeEnabled();
+  await update({ ...ready, desktop: { mode: 'shared' } });
+  await expect(retry).toBeHidden();
+  if (bootstrap) await expect(message).toHaveText('正在打开管理页面…');
+  else await expect(page.locator('.capability-status')).toContainText('Codex 已连接');
+  expect(await page.evaluate(() => (window as unknown as { nativeCalls: string[] }).nativeCalls)).toEqual([]);
+});

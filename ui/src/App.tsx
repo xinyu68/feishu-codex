@@ -223,6 +223,7 @@ function Desktop() {
   const hostFailed = desktop?.state === 'error';
   const retrying = desktop?.retryPending === true || action === 'retry';
   const recovery = retrying || hostFailed || offline;
+  const starting = desktop?.state === 'starting' && !recovery;
   const recoveryMessage = retrying ? '正在重新连接本机服务…'
     : hostFailed ? desktop.reason || desktop.error || '本机服务暂时无法连接。' : '本机服务已断开，正在尝试恢复。';
   const preparingRuntime = desktop?.runtime?.state === 'preparing';
@@ -239,9 +240,10 @@ function Desktop() {
   const release = desktop?.shellVersion || state?.service.version;
   const configured = config?.appId && config.hasSecret && !state?.migration?.length;
   const readyStatus = connected && codexReady;
-  const showGuidance = stopping || recovery || preparingRuntime || desktop?.codexUpdate || switchingDesktop || independentDesktop ||
+  const showGuidance = stopping || recovery || starting || preparingRuntime || desktop?.codexUpdate || switchingDesktop || independentDesktop ||
     openingDesktop || desktop?.launch?.state === 'error' || desktop?.canWrite === false;
   const codexText = codexReady ? desktop?.desktop?.mode === 'closed' ? 'Codex 可用' : 'Codex 已连接'
+    : starting ? desktop.desktop?.mode === 'starting' ? 'Codex 启动中' : 'Codex 连接中'
     : state?.codex.authenticated === false ? 'Codex 未登录' : 'Codex 未连接';
   const feishuText = state && !offline ? connectionLabel[state.connection.status] : '飞书未连接';
   const feedback = error ? <div role="alert" className="feedback">
@@ -261,7 +263,7 @@ function Desktop() {
         : desktop?.codexUpdate ? <div className="notice-bar desktop-guidance opening" role="status">{desktop.codexUpdate.state === 'recovering' && <LoaderCircle size={15} className="spin" />}<span>{desktop.codexUpdate.message}</span>{desktop.codexUpdate.state === 'expired' && <button disabled={Boolean(action)} onClick={() => void desktopAction('retry')}>重试连接<ChevronRight size={14} /></button>}</div>
         : switchingDesktop ? <div className="notice-bar desktop-guidance opening" role="status"><LoaderCircle size={15} className="spin" /><span>{desktop?.launch?.state === 'confirming' ? '请在弹窗中确认是否重启 Codex。' : '正在重启 Codex 并连接飞书…'}</span></div>
         : independentDesktop ? <div className="notice-bar warning desktop-guidance"><span><strong>Codex 已打开，但尚未连接飞书</strong><small>{desktop?.launch?.state === 'error' ? desktop.launch.message : '飞书发送已暂停。连接会重启 Codex 并停止正在运行的任务。'}{!window.feishuCodex && '请在 Feishu Codex 桌面应用中连接。'}</small></span>{window.feishuCodex && <button disabled={Boolean(action)} onClick={() => void desktopAction('switchToShared')}>连接飞书<ChevronRight size={14} /></button>}</div>
-        : openingDesktop ? <div className="notice-bar desktop-guidance opening" role="status"><LoaderCircle size={15} className="spin" /><span>{desktop?.launch?.message || '正在打开 Codex，连接后可与飞书共同操作。'}</span></div>
+        : starting || openingDesktop ? <div className="notice-bar desktop-guidance opening" role="status"><LoaderCircle size={15} className="spin" /><span>{starting ? desktop.reason || '正在连接本机服务…' : desktop?.launch?.message || '正在打开 Codex，连接后可与飞书共同操作。'}</span></div>
         : desktop?.launch?.state === 'error' ? <div className="notice-bar warning desktop-guidance"><span>{desktop.launch.message || 'Codex 尚未打开，可以重试。'}</span><button disabled={Boolean(action)} onClick={() => void desktopAction(canOpenDesktop ? 'openCodex' : 'retry')}>{canOpenDesktop ? '重试打开' : '重试连接'}</button></div>
         : desktop?.canWrite === false && <div className="notice-bar desktop-guidance">{desktop.reason || desktop.error || 'Codex 还未就绪'}{native && <button disabled={busy} onClick={()=>desktopAction('retry')}>重试连接</button>}</div>}
   </>;
@@ -314,7 +316,7 @@ function Desktop() {
           <button className={'capability-status' + (readyStatus ? ' ok' : '')} onClick={() => navigate('应用设置')}>
             <span className={connected ? 'online' : ''} title={state.connection.detail}>{feishuText}</span>
             <span className={codexReady ? 'online' : ''}
-              title={codexReady && desktop?.desktop?.mode === 'closed' ? 'Codex 桌面未打开，飞书仍可使用' : state.codex.error}>{codexText}</span>
+              title={starting ? desktop.reason : codexReady && desktop?.desktop?.mode === 'closed' ? 'Codex 桌面未打开，飞书仍可使用' : state.codex.error}>{codexText}</span>
             <ChevronRight size={15}/>
           </button>
           <div className="version"><Monitor size={14}/>本机运行<span>v{release}</span></div>
@@ -330,7 +332,7 @@ function Desktop() {
               <button className="ghost command-help" aria-label="飞书命令" title="飞书命令" aria-haspopup="dialog"
                 onClick={() => setShowCommands(true)}><SquareTerminal size={16}/><span>飞书命令</span></button>
               {native && (!independentDesktop || (preparingRuntime && !recovery)) && <button className="open-codex"
-                disabled={busy || recovery || preparingRuntime || openingDesktop || switchingDesktop}
+                disabled={busy || recovery || starting || preparingRuntime || openingDesktop || switchingDesktop}
                 onClick={() => desktopAction(independentDesktop ? 'switchToShared' : 'openCodex')}>
                 {independentDesktop ? '连接飞书' : '打开 Codex'}<ArrowUpRight size={16}/>
               </button>}
@@ -379,7 +381,7 @@ function Desktop() {
                     </div>
                   </div>
                   {!connected && state.connection.detail && <p className="warning-text">{state.connection.detail}</p>}
-                  {!codexReady && <p className="warning-text">{state.codex.authenticated === false ? '请在 Codex 桌面登录。' : state.codex.error || codexText}</p>}
+                  {!codexReady && !starting && <p className="warning-text">{state.codex.authenticated === false ? '请在 Codex 桌面登录。' : state.codex.error || codexText}</p>}
                   <RobotPermissions appId={config.appId} check={state.permissionCheck} connected={connected}
                     initiallyOpen={missing.length > 0} pending={action === 'permissions/check'}
                     recheck={() => perform('permissions/check', () => request('/api/permissions/check', {}))}/>

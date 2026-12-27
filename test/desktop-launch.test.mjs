@@ -45,6 +45,21 @@ test('an already shared Codex satisfies startup without opening or focusing', as
   await drain(); assert.equal(f.calls(), 0); assert.equal(f.coordinator.getState().state, 'idle');
 });
 
+test('native desktop startup defers to the host without masking a later timeout or reopening the desktop', async () => {
+  for (const mode of ['starting','unknown']) {
+    const f = fixture();
+    f.coordinator.start(enabled);
+    f.coordinator.update({ state: mode === 'starting' ? 'starting' : 'paused', nativeDesktop: true, desktop: { mode, pids: [12] } });
+    assert.equal(f.coordinator.getState().state, 'idle');
+    f.advance(95_000);
+    f.coordinator.update({ state:'paused', desktop:{ mode:'unknown', pids:[12] } });
+    assert.equal(f.coordinator.getState().state, 'idle');
+    f.coordinator.update(ready());
+    await drain();
+    assert.equal(f.calls(), 0);
+  }
+});
+
 test('an independent Codex is left untouched and requires an explicit switch', async () => {
   const f = fixture(); f.coordinator.update(ready('independent', false)); f.coordinator.start(enabled);
   assert.equal(f.coordinator.getState().state, 'error');

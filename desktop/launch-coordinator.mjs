@@ -74,7 +74,9 @@ export class LaunchCoordinator {
     if (!this.intent || this.inFlight) return;
     if (this.intent.kind === 'startup' && (!this.status || this.status.state === 'setup')) { this.intent.deadline = null; return; }
     const mode = this.status.desktop?.mode;
-    if (mode === 'shared' && !this.status.codexUpdate) { this.intent = null; this.publish({ state: 'idle' }); return; }
+    // Once the desktop exists the host owns connection progress and timeouts.
+    const running = mode === 'shared' || mode === 'starting' || (mode === 'unknown' && this.status.desktop.pids?.length);
+    if (running && !this.status.codexUpdate) { this.intent = null; this.publish({ state: 'idle' }); return; }
     if (this.status.state === 'starting' && this.status.hostConnecting === true) {
       this.intent.deadline = null;
       this.publish({ state: 'opening', message: WAITING_MESSAGE });

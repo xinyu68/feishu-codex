@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
 import { atomicJson, closeWindowVerified, inspectWindows, readJson, runPowerShell, stopVerified } from './windows.mjs';
-import { canonicalEnvironment, canRetireReusedIdentity, desktopMode, matchesEntry, RestartBudget, samePath, sameProcess, writePermission } from './lifecycle.mjs';
+import { canonicalEnvironment, canRetireReusedIdentity, desktopMode, matchesEntry, RestartBudget, samePath, sameProcess, startupTimeoutMs, writePermission } from './lifecycle.mjs';
 import { checkIdleServices, closeSharedDesktop, waitForChildExit } from './shutdown.mjs';
 import { availableSessions, matchSession, sessionSecret } from './native-link.mjs';
 import { applicationExecutables, stopIndependentDesktop } from './switch-desktop.mjs';
@@ -196,6 +196,7 @@ async function runHost(options, dataDir, directory, log, startup) {
   let desktop = {mode:'unknown',pids:[],reason:'正在检测官方 Codex…'};
   const recovery = new RestartBudget({maxFailures:3});
   let connectedRoot, retryLaunchAt = 0;
+  let observedRoot, observedAt, sessionSeenAt, connectedAt;
   await register();
   await fs.unlink(activeFile).catch(error => { if (error.code !== 'ENOENT') throw error; });
   let publicState;
@@ -216,8 +217,24 @@ async function runHost(options, dataDir, directory, log, startup) {
 
   async function publish({ persist = true } = {}) {
     const plain = item => ({ state: item.state, pid: item.identity?.pid || null, error: item.error || null, failures: item.budget.failures.length, nextRetryAt: item.budget.nextAt || null });
-    const gate = writePermission({ runtime: components.runtime, bridge: components.bridge, desktop, stopping });
-    publicState = { version: 1, appVersion: '0.2.10', pid: process.pid, state: stopping ? 'stopping' : gate.canWrite ? 'ready' : 'paused', ...gate,
+    const { runtime, bridge } = components;
+    const gate = writePermission({ runtime, bridge, desktop, stopping });
+    let state = stopping ? 'stopping' : gate.canWrite ? 'ready' : 'paused';
+    if (state === 'paused') {
+      if (!publicState) {
+        // The shell may read /status before the first process inspection completes.
+        state = 'starting';
+      } else if (['blocked','backoff','unhealthy'].includes(bridge.state)) {
+        gate.reason = bridge.error || '飞书服务启动失败，正在等待重试。';
+      } else if (runtime.state === 'starting' || (desktop.mode === 'closed' && launchDeadline > Date.now())) {
+        state = 'starting';
+        if (runtime.state !== 'starting') gate.reason = '正在启动 Codex…';
+      } else if (runtime.state === 'ready' && bridge.state === 'starting') {
+        state = 'starting';
+        gate.reason = '正在启动本机消息服务…';
+      }
+    }
+    publicState = { version: 1, appVersion: '0.2.10', pid: process.pid, state, ...gate,
       runtime: plain(components.runtime), bridge: plain(components.bridge), desktop, nativeDesktop: true,
       bridgeUrl: `http://127.0.0.1:${bridgePort}`, updatedAt: new Date().toISOString() };
     if (registrationError) Object.assign(publicState,{state:'error',reason:registrationError,canWrite:false});
@@ -315,17 +332,34 @@ async function runHost(options, dataDir, directory, log, startup) {
       } finally { await output.close(); await error.close(); }
       return;
     }
-    let ready = false;
+    let ready = false, mismatched = false;
     try {
-        if (listeners.length) { const response = await fetch(`http://127.0.0.1:${bridgePort}/health`, { signal: AbortSignal.timeout(2_000) }); const health = await response.json(); ready = response.ok && health.name === 'feishu-codex' && health.pid === live.pid; }
+      if (listeners.length) {
+        const response = await fetch(`http://127.0.0.1:${bridgePort}/health`, { signal: AbortSignal.timeout(2_000) });
+        const health = await response.json();
+        mismatched = health.name !== 'feishu-codex' || health.pid !== live.pid;
+        ready = response.ok && !mismatched;
+      }
     } catch { ready = false; }
+    if (mismatched) { item.state = 'blocked'; item.error = '飞书服务身份不匹配，请检查本机服务后重试。'; return; }
+    // A newly spawned bridge can take several seconds to bind on a cold boot.
+    // Do not grant this grace period after it has already served a health check.
+    if (item.state === 'starting') {
+      const elapsed = Date.now() - Date.parse(live.startedAt);
+      if (!ready && elapsed >= 0 && elapsed < startupTimeoutMs) return;
+      await log(`飞书消息服务启动计时：${ready ? '就绪' : '等待超时'}，耗时 ${elapsed}ms。`);
+    }
     item.state = ready ? 'ready' : 'unhealthy';
     item.error = ready ? '' : '进程仍在运行，但暂未就绪。已暂停发送，不会强行结束正在进行的任务。';
     if (ready) item.budget.stable();
   }
 
   function classify(current) {
-    return desktopMode(current, current.nativeSession?.port, null);
+    const result = desktopMode(current, current.nativeSession?.port, null);
+    if (result.mode === 'starting' && connectedAt && sameProcess(observedRoot, current.desktopRoots[0])) {
+      return { mode:'unknown', pids:result.pids, reason:'Codex 连接已断开，正在自动检测。' };
+    }
+    return result;
   }
 
   // Windows can lose the path of a short-lived ChatGPT.exe during enumeration.
@@ -346,6 +380,17 @@ async function runHost(options, dataDir, directory, log, startup) {
     const next = current.nativeSession;
     const runtime = components.runtime;
     const previous = connectedRoot;
+    const rootProcess = current.desktopRoots[0];
+    if (desktop.mode === 'closed') {
+      if (observedRoot && !connectedAt) await log('Codex 在连接完成前退出。');
+      if (observedRoot || current.desktopExit) launchDeadline = 0;
+      observedRoot = null;
+    } else if (rootProcess && !current.unknownDesktop && current.desktopRoots.length === 1 && !sameProcess(observedRoot, rootProcess)) {
+      observedRoot = rootProcess;
+      observedAt = Date.now();
+      sessionSeenAt = connectedAt = null;
+      await log(`检测到 Codex 进程（PID ${rootProcess.pid}），已运行 ${observedAt - Date.parse(rootProcess.startedAt)}ms。`);
+    }
     if (desktop.mode === 'closed' && previous) {
       const exit = current.desktopExit;
       const changed = current.desktopPackagePath && !samePath(previous.exe,current.desktopPackagePath);
@@ -358,12 +403,16 @@ async function runHost(options, dataDir, directory, log, startup) {
     if (!next || desktop.mode !== 'shared' || endpoint?.proxy !== next.proxy || endpoint?.url !== next.url) {
       if (endpoint) await fs.unlink(activeFile).catch(error => { if (error.code !== 'ENOENT') throw error; });
       endpoint = undefined;
-      runtime.state = 'stopped'; runtime.identity = null;
+      runtime.state = desktop.mode === 'starting' ? 'starting' : 'stopped'; runtime.identity = null;
       runtime.error = desktop.reason || 'Codex 已退出，重新打开后将自动连接。';
     }
     if (desktop.mode !== 'closed') retryLaunchAt = 0;
     if (!next || desktop.mode !== 'shared') return;
-    connectedRoot = current.desktopRoots[0];
+    connectedRoot = rootProcess;
+    if (!sessionSeenAt) {
+      sessionSeenAt = Date.now();
+      await log(`Codex 连接计时：等待会话 ${sessionSeenAt - observedAt}ms。`);
+    }
     launchDeadline = 0;
     try {
       const credential = await sessionSecret(linkDir,next.proxy);
@@ -381,10 +430,17 @@ async function runHost(options, dataDir, directory, log, startup) {
       endpoint = { ...next, key };
       runtime.identity = current.processes.find(p => p.pid === next.server);
       runtime.state = 'ready'; runtime.error = '';
+      if (!connectedAt) {
+        connectedAt = Date.now();
+        await log(`Codex 连接计时：会话验证 ${connectedAt - sessionSeenAt}ms，检测到进程至就绪 ${connectedAt - observedAt}ms。`);
+      }
     } catch (error) {
       if (endpoint) await fs.unlink(activeFile).catch(()=>{});
       endpoint = undefined;
-      runtime.state = 'unhealthy'; runtime.error = error.message;
+      const waiting = !connectedAt && Date.now() - Date.parse(rootProcess.startedAt) < startupTimeoutMs
+        && ['RUNTIME_PROBE_TIMEOUT', 'RUNTIME_ACCOUNT_UNAVAILABLE', 'RUNTIME_CONNECTION_CLOSED', 'ECONNREFUSED'].includes(error.code);
+      runtime.state = waiting ? 'starting' : 'unhealthy';
+      runtime.error = waiting ? '正在等待 Codex 完成连接…' : error.message;
     }
   }
 
@@ -433,14 +489,18 @@ async function runHost(options, dataDir, directory, log, startup) {
     if (launchDeadline > Date.now()) return {ok:true,pending:true};
     if (desktop.mode !== 'closed') throw Error(desktop.reason);
     const resultFile = path.join(directory,'desktop-launch-result.json');
-    launchDeadline = Date.now()+20000;
+    const launchStarted = Date.now();
+    launchDeadline = launchStarted + 20_000;
+    await publish();
     try {
       await executePowerShell(path.join(root,'scripts','launch-native.ps1'),['-EntryPath',entry,'-ResultPath',resultFile],{timeout:45000});
       const result = await readJson(resultFile);
       if (!result?.started || result.error) throw Error(result?.error || 'Codex 启动结果尚未确认。');
+      await log(`Codex 启动命令耗时 ${Date.now() - launchStarted}ms。`);
       return {ok:true,message:'已打开 Codex，正在等待连接。'};
     } catch (error) {
       launchDeadline = 0;
+      await publish();
       if ((await inspectFresh()).desktopRoots?.length === 1) return {ok:true,pending:true};
       throw error;
     }
@@ -551,13 +611,17 @@ async function runHost(options, dataDir, directory, log, startup) {
     throw error;
   }
   await log('桌面后台已启动；不会在 Windows 登录时自动启动。');
+  let nextInspection = 0;
   const interval = setInterval(() => {
-    if (!busy && !stopping) void serialized(tick).catch(async error => {
+    const starting = publicState.state === 'starting' || components.bridge.state === 'starting';
+    if (busy || stopping || (!options.pollMs && !starting && performance.now() < nextInspection)) return;
+    nextInspection = performance.now() + 5_000;
+    void serialized(tick).catch(async error => {
       publicState = { ...publicState, state: 'paused', canWrite: false, reason: '无法读取系统状态，已暂停发送。', updatedAt: new Date().toISOString() };
       await persistState(publicState);
       await log(error.message);
     }).catch(() => {});
-  }, options.pollMs || 5_000);
+  }, options.pollMs || 1_000);
   server.once('close', () => clearInterval(interval));
   void serialized(async () => {
     try { await tick({ startupTrace: startup }); }

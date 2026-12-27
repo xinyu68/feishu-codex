@@ -4,12 +4,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import { startHost, runtimeProbe } from '../desktop/host.mjs';
 import { availableSessions, matchSession, sessionSecret } from '../desktop/native-link.mjs';
-import { desktopMode } from '../desktop/lifecycle.mjs';
+import { desktopMode, writePermission } from '../desktop/lifecycle.mjs';
 import { WebsocketCodexConnection, desktopEndpoint } from '../src/codex-websocket.ts';
 import { assertWriteAllowed } from '../src/write-gate.ts';
 
@@ -120,8 +120,18 @@ test('native desktop alone owns the server, regardless of port records and launc
   const {root,snapshot}=await setup(t);
   assert.equal(desktopMode({...snapshot,unknownDesktop:true}).identityPending,true);
   assert.equal(desktopMode({...snapshot,unknownDesktop:true,desktopRoots:[root,{pid:99}]}).identityPending,false);
-  assert.equal(desktopMode({...snapshot,nativeSession:null},30218,root).mode,'independent');
-  assert.equal(desktopMode({...snapshot,desktopRoots:[{...root,startedAt:new Date().toISOString()}],nativeSession:null}).mode,'unknown');
+  const unresolved = {...snapshot,nativeSession:null};
+  assert.equal(desktopMode(unresolved,30218,root).mode,'unknown');
+  assert.equal(desktopMode({...unresolved,desktopRoots:[{...root,startedAt:new Date().toISOString()}]}).mode,'starting');
+  const cli = {...snapshot.processes.at(-1),commandLine:'codex.exe app-server'};
+  const mode = (parentPid, args = '') => desktopMode({...unresolved,processes:[
+    ...snapshot.processes.slice(0,3), {...cli,parentPid,commandLine:cli.commandLine+args}
+  ]}).mode;
+  assert.equal(mode(11),'independent');
+  assert.equal(mode(13),'independent');
+  assert.equal(mode(99),'unknown');
+  assert.equal(mode(11,' --print-startup-config'),'unknown');
+  assert.equal(mode(11,' --listen ws://127.0.0.1:0'),'unknown');
   assert.equal(desktopMode({...snapshot,desktopRoots:[],nativeSession:null}).mode,'closed');
   assert.equal(desktopMode({...snapshot,nativeSession:{server:15}}).mode,'shared');
 });
@@ -217,4 +227,72 @@ for(const desktopFirst of [true,false]) test('host attaches, disconnects and res
   assert.equal(launches,desktopFirst?0:1);
   await write('session-14.key','bad');
   assert.equal((await control('retry')).canWrite,false);
+});
+
+for (const readyAt of [32, 65]) test(`cold desktop connects after ${readyAt}s without manual retry`, {skip:process.platform!=='win32'}, async t => {
+  const {dir, native, snapshot, root} = await setup(t);
+  const product = path.join(dir, 'product'), saved = path.join(dir, 'desktop');
+  await fs.writeFile(path.join(saved, 'deployment.json'), JSON.stringify({state:'active',productRoot:product}));
+  const base = Date.now();
+  root.startedAt = new Date(base).toISOString();
+  let seconds = 0, poll, inspections = 0, spawns = 0, auth = true;
+  t.mock.method(Date,'now',()=>base + seconds*1000);
+  t.mock.method(performance,'now',()=>seconds*1000);
+  t.mock.method(globalThis,'setInterval',(callback,ms)=>{ assert.equal(ms,1000); poll = callback; });
+  t.mock.method(http.Server.prototype,'listen',function (_port,_host,ready) { queueMicrotask(ready); return this; });
+  const own = {pid:process.pid,exe:process.execPath,startedAt:root.startedAt};
+  const service = {...own,pid:999834,parentPid:own.pid,commandLine:'"'+path.join(product,'build','server','server.js')+'"'};
+  t.mock.method(globalThis,'fetch',async()=>Response.json({name:'feishu-codex',pid:service.pid}));
+  const host = await startHost({root:product,dataDir:dir,codexHome:path.join(dir,'home'),linkEntry:'test',
+    inspector:async()=>{
+      inspections++;
+      return {
+        processes:[own,...(spawns?[service]:[]),...(seconds >= readyAt ? snapshot.processes : [root])],
+        desktopRoots:[root],
+        connections:[...(seconds >= 12 ? [{pid:service.pid,state:'Listen',localAddress:'127.0.0.1',localPort:8790}] : []),
+          ...(seconds >= readyAt ? snapshot.connections : [])],
+      };
+    },
+    spawnProcess:()=>{
+      spawns++;
+      const child = Object.assign(new EventEmitter(),{pid:service.pid,exitCode:null,signalCode:null});
+      queueMicrotask(()=>child.emit('spawn'));
+      return child;
+    },
+    runPowerShell:async()=>assert.fail('unexpected desktop launch'),
+    runtimeProbe:async()=>({ready:true,authenticated:auth}),
+  });
+  t.after(()=>host.server.close());
+  await host.whenIdle();
+  const advance = async time => {
+    seconds = time;
+    poll();
+    await host.whenIdle();
+    return JSON.parse(await fs.readFile(path.join(saved,'host-state.json'),'utf8'));
+  };
+  for (const time of [1,2,12,15,18,29,30,31,...(readyAt>60?[32,59,60]:[])]) {
+    const before = inspections;
+    const state = await advance(time);
+    assert.equal(inspections,before+1);
+    assert.equal(state.bridge.state,time < 12 ? 'starting' : 'ready');
+    assert.equal(state.state,time < 60 ? 'starting' : 'paused');
+    assert.equal(state.desktop.mode,time < 60 ? 'starting' : 'unknown');
+    assert.equal(state.canWrite,false);
+    assert.match(state.reason,time < 30 ? /正在启动 Codex/ : time < 60 ? /启动时间较长/ : /等待超时/);
+    assert.equal(writePermission({...state,runtime:{state:'ready'}}).canWrite,false);
+    assert.throws(()=>desktopEndpoint(native));
+  }
+  assert.equal((await advance(readyAt)).canWrite,true);
+  assert.equal(desktopEndpoint(native).url,url+'/');
+  const before = inspections;
+  await advance(readyAt+1);
+  assert.equal(inspections,before);
+  auth = false;
+  const failed = await advance(readyAt+5);
+  assert.equal(failed.state,'paused');
+  assert.match(failed.reason,/登录/);
+  assert.equal(spawns,1);
+  const log = await fs.readFile(path.join(saved,'host.log'),'utf8');
+  assert.match(log,/飞书消息服务启动计时：就绪，耗时 12000ms/);
+  assert.ok(log.includes('等待会话 '+readyAt*1000+'ms'));
 });

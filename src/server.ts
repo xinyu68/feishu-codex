@@ -80,7 +80,7 @@ export async function startServer(options: { port?: number; dataDir?: string; co
     const { updatedAt: _updated, ...status } = readDesktopRuntimeStatus(gateFile);
     const current = JSON.stringify(status);
     if (status.state === 'ready') bridge.reportConnectionState(false);
-    else if (status.state !== 'stopping' && status.desktop?.mode !== 'independent') bridge.reportConnectionState(true);
+    else if (status.state !== 'starting' && status.state !== 'stopping' && status.desktop?.mode !== 'independent') bridge.reportConnectionState(true);
     void bridge.flushConnectionAlerts().catch(error => store.log('warn', `连接提示检查失败：${errorText(error)}`));
     if (current !== previousHostStatus) { previousHostStatus = current; publish({ type: 'runtime' }); }
   }, 3000) : undefined;

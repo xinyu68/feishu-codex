@@ -52,6 +52,22 @@ export function matchesEntry(process, entry) {
   return new RegExp(`(?:^|\\s)"?${escaped}(?:"|\\s|$)`, 'i').test(process.commandLine);
 }
 
+export const startupTimeoutMs = 60_000;
+
+// Only a standalone app-server launched by this desktop is evidence that
+// reconnecting requires a restart. A missing session file alone isn't.
+function hasStandaloneServer(processes, root) {
+  const byPid = new Map(processes.map(item => [item.pid, item]));
+  return processes.some(item => {
+    if (!/(?:^|[\\/])codex\.exe$/i.test(item.exe ?? '') || !/\bapp-server\b/.test(item.commandLine ?? '')
+        || /--(?:print-startup-config|help|version|listen|ws-auth|ws-token-file)\b/.test(item.commandLine)) return false;
+    let parent = byPid.get(item.parentPid);
+    // The launcher can also fall back to running the unmodified CLI directly.
+    if (/(?:^|[\\/])feishu-codex-link\.exe$/i.test(parent?.exe ?? '')) parent = byPid.get(parent.parentPid);
+    return parent?.pid === root.pid || (parent?.parentPid === root.pid && samePath(parent.exe, root.exe));
+  });
+}
+
 export function desktopMode(snapshot, sharedPort, launched) {
   const roots = snapshot.desktopRoots ?? [];
   if (snapshot.unknownDesktop) return { mode: 'unknown', pids: [], identityPending: roots.length <= 1, reason: '无法确认正在运行的 Codex 身份，已暂停发送。' };
@@ -59,9 +75,14 @@ export function desktopMode(snapshot, sharedPort, launched) {
   if (Object.hasOwn(snapshot,'nativeSession')) {
     if (roots.length !== 1) return {mode:'unknown',pids:[],reason:'检测到多个 Codex 窗口进程，已暂停连接。'};
     if (snapshot.nativeSession) return { mode:'shared',pids:[roots[0].pid],reason:'' };
-    const age = Date.now() - Date.parse(roots[0].startedAt);
-    if (age < 18000) return {mode:'unknown',pids:[roots[0].pid],reason:'正在等待官方 Codex 启动并连接…'};
-    return {mode:'independent',pids:[roots[0].pid],reason:'Codex 未加载连接组件。请保存工作并重新打开 Codex。'};
+    const root = roots[0], pids = [root.pid];
+    const age = Date.now() - Date.parse(root.startedAt);
+    if (!Number.isFinite(age) || age < 0) return {mode:'unknown',pids,reason:'无法确认 Codex 启动时间，请重试连接。'};
+    if (hasStandaloneServer(snapshot.processes ?? [], root)) {
+      return {mode:'independent',pids,reason:'Codex 未加载连接组件。请保存工作并重新打开 Codex。'};
+    }
+    if (age >= startupTimeoutMs) return {mode:'unknown',pids,reason:'Codex 连接等待超时，仍在自动检测。'};
+    return {mode:'starting',pids,reason:age < 30_000 ? '正在启动 Codex…' : 'Codex 启动时间较长，正在等待连接…'};
   }
   let shared = 0;
   for (const root of roots) {
@@ -105,7 +126,7 @@ export class RestartBudget {
 
 export function writePermission({ runtime, bridge, desktop, stopping = false }) {
   if (stopping) return { canWrite: false, reason: '后台正在退出。' };
-  if (['independent', 'unknown'].includes(desktop.mode)) return { canWrite: false, reason: desktop.reason };
+  if (['independent', 'unknown', 'starting'].includes(desktop.mode)) return { canWrite: false, reason: desktop.reason };
   if (runtime.state !== 'ready') return { canWrite: false, reason: runtime.error || 'Codex 服务尚未就绪，消息不会自动重发。' };
   if (bridge.state !== 'ready') return { canWrite: false, reason: bridge.error || '飞书服务尚未就绪。' };
   return { canWrite: true, reason: '' };
